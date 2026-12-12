@@ -227,7 +227,7 @@ fn long_unicode_names_survive_file_commands_and_prepared_journal_recovery(
     connection.execute(
         "INSERT INTO operation_journal (id, kind, state, created_at, updated_at)
          VALUES (?1, 'import-copy', 'prepared', ?2, ?2)",
-        rusqlite::params![id, chrono::Utc::now().to_rfc3339()],
+        rusqlite::params![id, rsbts::format_timestamp(rsbts::Timestamp::now())],
     )?;
     connection.execute(
         "INSERT INTO operation_files

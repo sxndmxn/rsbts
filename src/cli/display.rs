@@ -108,7 +108,7 @@ impl DisplayTemplate {
                     .map(|path| path.display().to_string())
                     .unwrap_or_default(),
             ),
-            "added" => Some(album.added.to_rfc3339()),
+            "added" => Some(rsbts::format_timestamp(album.added)),
             _ => flexible_value(&album.extended.flexible_fields, name),
         })
     }
@@ -151,8 +151,8 @@ fn item_value(item: &Item, name: &str) -> Option<String> {
         "bitrate" => item.bitrate.to_string(),
         "length" => item.length.to_string(),
         "file_size" => optional(item.file_size),
-        "added" => item.added.to_rfc3339(),
-        "mtime" => item.mtime.to_rfc3339(),
+        "added" => rsbts::format_timestamp(item.added),
+        "mtime" => rsbts::format_timestamp(item.mtime),
         "singleton" => u8::from(item.singleton).to_string(),
         _ => return flexible_value(&item.extended.flexible_fields, name),
     })

@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use chrono::Utc;
+use rsbts::Timestamp;
 
 use rsbts::db::Library;
 use rsbts::query::Query;
@@ -22,7 +22,7 @@ fn fixture(directory: &Path) -> Result<Library, Box<dyn std::error::Error>> {
             year: None,
             artpath: Some(artwork),
             external_id: None,
-            added: Utc::now(),
+            added: Timestamp::now(),
             extended: ExtendedMetadata::default(),
         };
         let mut items = Vec::new();
@@ -49,8 +49,8 @@ fn fixture(directory: &Path) -> Result<Library, Box<dyn std::error::Error>> {
                 file_size: Some(metadata.len()),
                 track_external_id: None,
                 release_external_id: None,
-                added: Utc::now(),
-                mtime: metadata.modified()?.into(),
+                added: Timestamp::now(),
+                mtime: Timestamp::try_from(metadata.modified()?)?,
                 singleton: false,
                 extended: ExtendedMetadata::default(),
             });

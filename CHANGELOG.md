@@ -6,6 +6,20 @@ breaks.
 
 ## [Unreleased]
 
+### Changes for 0.5
+
+The Rust API now uses `rsbts::Timestamp` from Jiff.
+See the [migration instructions](docs/api-compatibility.md#migration-from-04-to-05).
+The database schema stays at version 10.
+The locked dependencies include updates to SQLite, Rustix, Serde, Tokio, and URL.
+
+- File operations reject obsolete tag and move previews.
+- Tag updates check the item ID and path before they change the catalog.
+- Modification previews check track and disc totals before confirmation.
+- Query validation rejects empty patterns and explicit selections that contain only sort terms for updates and verification.
+- APEv2 writes preserve movement numbers and totals across repeated writes.
+- Fixity runs check the reviewed asset count and finish on the last full page.
+
 ### Core commands
 
 The compatibility target now excludes plugins.

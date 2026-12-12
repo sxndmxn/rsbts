@@ -1,11 +1,25 @@
 # Public API compatibility
 
-`rsbts` 0.4 is a pre-1.0 Rust library and CLI. Minor releases may make
+`rsbts` 0.5 is a pre-1.0 Rust library and CLI. Minor releases may make
 intentional breaking API changes, but patch releases preserve the documented
 public API and machine-output contracts. Every intentional break requires a
 minor version bump, a changelog entry, and a migration note.
 
-## Stable commitments in 0.4
+## Migration from 0.4 to 0.5
+
+The Rust API now uses `rsbts::Timestamp`, which exports `jiff::Timestamp`.
+This change affects items, albums, provider jobs, fixity schedules, and retention cutoffs.
+Replace `chrono::DateTime<chrono::Utc>` with `rsbts::Timestamp`.
+Replace `chrono::Utc::now()` with `rsbts::Timestamp::now()`.
+Use `rsbts::Timestamp::try_from(system_time)?` for file times.
+Jiff rejects times outside its supported range.
+Use `rsbts::format_timestamp(timestamp)` to reproduce the catalog format.
+Existing catalogs keep the same schema and UTC timestamp format.
+
+Use the `complete` field to stop a paged fixity run.
+The last full page now completes the run.
+
+## Stable commitments in 0.5
 
 - Validated identifiers and bounded numeric domain values cannot be
   deserialized around their constructors. Construction-invariant fields are

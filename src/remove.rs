@@ -134,22 +134,24 @@ pub struct RemovalReport {
 #[derive(Debug, Clone)]
 pub struct PurgePlan {
     files: Vec<RetainedJournalFile>,
-    completed_before: chrono::DateTime<chrono::Utc>,
+    completed_before: jiff::Timestamp,
     plan_id: Option<PlanId>,
 }
 
 impl PurgePlan {
     /// Calculate the cutoff date for a valid retention period.
     /// This calculation does not open the library.
-    pub fn retention_cutoff(older_than_days: u64) -> Result<chrono::DateTime<chrono::Utc>> {
+    pub fn retention_cutoff(older_than_days: u64) -> Result<jiff::Timestamp> {
         let days = i64::try_from(older_than_days).map_err(|_error| {
             Error::Import("purge retention exceeds the supported duration".into())
         })?;
-        let duration = chrono::Duration::try_days(days)
+        let duration = days
+            .checked_mul(86_400)
+            .map(jiff::SignedDuration::from_secs)
             .ok_or_else(|| Error::Import("purge retention is out of range".into()))?;
-        chrono::Utc::now()
-            .checked_sub_signed(duration)
-            .ok_or_else(|| Error::Import("purge retention is out of range".into()))
+        jiff::Timestamp::now()
+            .checked_sub(duration)
+            .map_err(|_error| Error::Import("purge retention is out of range".into()))
     }
 
     pub fn build(library: &Library, older_than_days: u64) -> Result<Self> {
@@ -939,7 +941,7 @@ fn quarantine_path(path: &Path, operation_id: uuid::Uuid) -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::Utc;
+    use jiff::Timestamp;
 
     use crate::{Album, AudioFormat};
 
@@ -966,7 +968,7 @@ mod tests {
             year: None,
             artpath: artwork.map(Path::to_path_buf),
             external_id: None,
-            added: Utc::now(),
+            added: Timestamp::now(),
             extended: crate::ExtendedMetadata::default(),
         };
         let item = Item {
@@ -987,8 +989,8 @@ mod tests {
             file_size: Some(5),
             track_external_id: None,
             release_external_id: None,
-            added: Utc::now(),
-            mtime: Utc::now(),
+            added: Timestamp::now(),
+            mtime: Timestamp::now(),
             singleton: false,
             extended: crate::ExtendedMetadata::default(),
         };
@@ -1711,7 +1713,7 @@ mod tests {
             year: None,
             artpath: Some(artwork.clone()),
             external_id: None,
-            added: Utc::now(),
+            added: Timestamp::now(),
             extended: crate::ExtendedMetadata::default(),
         };
         let metadata = std::fs::metadata(&track)?;
@@ -1733,8 +1735,8 @@ mod tests {
             file_size: Some(metadata.len()),
             track_external_id: None,
             release_external_id: None,
-            added: Utc::now(),
-            mtime: metadata.modified()?.into(),
+            added: Timestamp::now(),
+            mtime: crate::timestamp::file_timestamp(metadata.modified()?)?,
             singleton: false,
             extended: crate::ExtendedMetadata::default(),
         };

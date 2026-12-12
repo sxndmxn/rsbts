@@ -1,9 +1,9 @@
 #![no_main]
 
-use chrono::Utc;
 use libfuzzer_sys::fuzz_target;
 use rsbts::import::assign_release_tracks;
 use rsbts::provider::ProviderTrack;
+use rsbts::Timestamp;
 use rsbts::{AudioFormat, ExtendedMetadata, Item};
 
 fuzz_target!(|data: &[u8]| {
@@ -27,8 +27,8 @@ fuzz_target!(|data: &[u8]| {
             file_size: None,
             track_external_id: None,
             release_external_id: None,
-            added: Utc::now(),
-            mtime: Utc::now(),
+            added: Timestamp::now(),
+            mtime: Timestamp::now(),
             singleton: false,
             extended: ExtendedMetadata::default(),
         })

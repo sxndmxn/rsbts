@@ -222,7 +222,7 @@ mod tests {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     use crate::{AudioFormat, ExtendedMetadata, PartialDate};
     #[cfg(any(target_os = "linux", target_os = "android"))]
-    use chrono::Utc;
+    use jiff::Timestamp;
 
     fn minimal_wav() -> Vec<u8> {
         let mut bytes = Vec::new();
@@ -545,8 +545,8 @@ mod tests {
             file_size: Some(metadata.len()),
             track_external_id: None,
             release_external_id: None,
-            added: Utc::now(),
-            mtime: metadata.modified()?.into(),
+            added: Timestamp::now(),
+            mtime: crate::timestamp::file_timestamp(metadata.modified()?)?,
             singleton: true,
             extended,
         };

@@ -4,7 +4,7 @@ use std::collections::HashSet;
 use std::io::{BufRead as _, BufReader, BufWriter, Write as _};
 use std::path::{Component, Path, PathBuf};
 
-use chrono::Utc;
+use jiff::Timestamp;
 use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -516,7 +516,7 @@ impl Library {
         let final_info = plan.output.join("bag-info.txt");
         let info_bytes = format!(
             "Bagging-Date: {}\nPayload-Oxum: {}.{}\n",
-            Utc::now().date_naive(),
+            Timestamp::now().strftime("%Y-%m-%d"),
             plan.byte_count,
             plan.asset_count
         );
@@ -666,7 +666,7 @@ impl Library {
                 run_id,
                 path_text(&plan.bag)?,
                 path_text(&plan.destination)?,
-                Utc::now().to_rfc3339()
+                crate::format_timestamp(Timestamp::now())
             ],
         )?;
 
@@ -713,7 +713,7 @@ impl Library {
         }
         output_root.rename_noreplace(&staged_restore, &plan.destination)?;
         self.mark_operation_files_published(operation)?;
-        let now = Utc::now().to_rfc3339();
+        let now = crate::format_timestamp(Timestamp::now());
         let transaction = self.conn.unchecked_transaction()?;
         transaction.execute(
             "UPDATE backup_restore_runs
@@ -810,7 +810,7 @@ impl Library {
         byte_count: u64,
     ) -> Result<ManifestReceipt> {
         let id = uuid::Uuid::new_v4().to_string();
-        let now = Utc::now().to_rfc3339();
+        let now = crate::format_timestamp(Timestamp::now());
         let transaction = self.conn.unchecked_transaction()?;
         transaction.execute(
             "INSERT INTO preservation_manifests
@@ -1377,7 +1377,7 @@ mod tests {
         let path = root.join(relative);
         let digests = digest_reader(std::fs::File::open(&path)?)?;
         let metadata = std::fs::metadata(&path)?;
-        let now = Utc::now().to_rfc3339();
+        let now = crate::format_timestamp(Timestamp::now());
         let capabilities = serde_json::to_string(&crate::roots::RootCapabilities::detect(root)?)?;
         library.conn.execute(
             "INSERT INTO library_roots
@@ -1467,7 +1467,7 @@ mod tests {
                 operation,
                 path_text(&plan.bag)?,
                 path_text(&plan.destination)?,
-                Utc::now().to_rfc3339()
+                crate::format_timestamp(Timestamp::now())
             ],
         )?;
         Ok((temporary, library, plan, operation))
@@ -2306,7 +2306,7 @@ mod tests {
         std::fs::create_dir(&source)?;
         let mut library = Library::open_in_memory()?;
         let root_id = RootId::new();
-        let now = Utc::now().to_rfc3339();
+        let now = crate::format_timestamp(Timestamp::now());
         library.conn.execute(
             "INSERT INTO library_roots
              (id, path, state, capabilities_json, created_at, updated_at)

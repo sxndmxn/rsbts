@@ -233,7 +233,7 @@ fn staging_path(destination: &Path, id: uuid::Uuid) -> Result<PathBuf> {
 
 #[cfg(all(test, any(target_os = "linux", target_os = "android")))]
 mod tests {
-    use chrono::Utc;
+    use jiff::Timestamp;
 
     use super::*;
     use crate::db::OperationKind;
@@ -259,8 +259,8 @@ mod tests {
             file_size: Some(metadata.len()),
             track_external_id: None,
             release_external_id: None,
-            added: Utc::now(),
-            mtime: metadata.modified()?.into(),
+            added: Timestamp::now(),
+            mtime: crate::timestamp::file_timestamp(metadata.modified()?)?,
             singleton: true,
             extended: ExtendedMetadata::default(),
         };
@@ -491,8 +491,8 @@ mod tests {
             file_size: Some(metadata.len()),
             track_external_id: None,
             release_external_id: None,
-            added: Utc::now(),
-            mtime: metadata.modified()?.into(),
+            added: Timestamp::now(),
+            mtime: crate::timestamp::file_timestamp(metadata.modified()?)?,
             singleton: true,
             extended: ExtendedMetadata::default(),
         };

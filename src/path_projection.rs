@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use chrono::Utc;
+use jiff::Timestamp;
 use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -195,7 +195,7 @@ impl Library {
         let id = if persist {
             let id =
                 self.create_durable_plan(PlanKind::PathProjection, &request, &preview, Some(1))?;
-            let now = Utc::now().to_rfc3339();
+            let now = crate::format_timestamp(Timestamp::now());
             let transaction = self.conn.unchecked_transaction()?;
             transaction.execute(
                 "INSERT INTO projection_plans
@@ -251,7 +251,10 @@ impl Library {
         self.approve_durable_plan(plan.id())?;
         self.conn.execute(
             "UPDATE projection_plans SET approved_at = ?2 WHERE id = ?1",
-            params![plan.id().as_str(), Utc::now().to_rfc3339()],
+            params![
+                plan.id().as_str(),
+                crate::format_timestamp(Timestamp::now())
+            ],
         )?;
         Ok(())
     }
@@ -430,7 +433,7 @@ impl Library {
             &plan.sha256,
             &plan.entry_identity,
         )?;
-        let now = Utc::now().to_rfc3339();
+        let now = crate::format_timestamp(Timestamp::now());
         let transaction = self.conn.unchecked_transaction()?;
         if transaction.execute(
             "UPDATE assets
@@ -636,7 +639,7 @@ mod tests {
         let library = Library::open_in_memory()?;
         let root_id = RootId::new();
         let capabilities = RootCapabilities::detect(root)?;
-        let now = Utc::now().to_rfc3339();
+        let now = crate::format_timestamp(Timestamp::now());
         library.conn.execute(
             "INSERT INTO library_roots
              (id, path, state, capabilities_json, created_at, updated_at)

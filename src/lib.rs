@@ -38,13 +38,15 @@ pub mod remove;
 pub mod roots;
 pub mod tag_projection;
 pub mod tags;
+mod timestamp;
 pub mod write;
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use chrono::{DateTime, Utc};
+pub use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
+pub use timestamp::format_timestamp;
 
 /// Audio container/codec family recorded for a library item.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -267,8 +269,8 @@ pub struct Item {
     pub file_size: Option<u64>,
     pub track_external_id: Option<ExternalId>,
     pub release_external_id: Option<ExternalId>,
-    pub added: DateTime<Utc>,
-    pub mtime: DateTime<Utc>,
+    pub added: Timestamp,
+    pub mtime: Timestamp,
     /// True when the item is intentionally not associated with an album.
     #[serde(default)]
     pub singleton: bool,
@@ -322,7 +324,7 @@ pub struct Album {
     pub year: Option<i32>,
     pub artpath: Option<PathBuf>,
     pub external_id: Option<ExternalId>,
-    pub added: DateTime<Utc>,
+    pub added: Timestamp,
     #[serde(default)]
     pub extended: ExtendedMetadata,
 }
@@ -387,7 +389,7 @@ fn validate_partial_date(date: &PartialDate) -> Result<()> {
         return Err(Error::Import("partial date is invalid".into()));
     }
     if let (Some(year), Some(month), Some(day)) = (date.year, date.month, date.day) {
-        if chrono::NaiveDate::from_ymd_opt(year, u32::from(month), u32::from(day)).is_none() {
+        if !crate::timestamp::valid_calendar_date(year, month, day) {
             return Err(Error::Import("partial date is invalid".into()));
         }
     }
@@ -509,5 +511,35 @@ mod tests {
         assert!(
             serde_json::from_str::<ExternalId>(r#"{"provider":"", "value":"release"}"#).is_err()
         );
+    }
+}
+
+#[cfg(test)]
+mod sql_trace {
+    use std::cell::RefCell;
+
+    use rusqlite::trace::{TraceEvent, TraceEventCodes};
+    use rusqlite::Connection;
+
+    thread_local! {
+        static TRACED_SQL: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    }
+
+    pub fn start_trace(connection: &mut Connection) -> rusqlite::Result<()> {
+        TRACED_SQL.with(|statements| statements.borrow_mut().clear());
+        connection.trace_v2(
+            TraceEventCodes::SQLITE_TRACE_STMT,
+            Some(|event: TraceEvent<'_>| {
+                if let TraceEvent::Stmt(statement, sql) = event {
+                    let expanded = statement.expanded_sql().unwrap_or_else(|| sql.to_owned());
+                    TRACED_SQL.with(|statements| statements.borrow_mut().push(expanded));
+                }
+            }),
+        )
+    }
+
+    pub fn stop_trace(connection: &mut Connection) -> rusqlite::Result<Vec<String>> {
+        connection.trace_v2(TraceEventCodes::empty(), None::<fn(TraceEvent<'_>)>)?;
+        Ok(TRACED_SQL.with(|statements| std::mem::take(&mut *statements.borrow_mut())))
     }
 }

@@ -2,9 +2,9 @@ use std::path::Path;
 use std::process::{Command, Output};
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
 use rsbts::db::Library;
 use rsbts::fixity::FixityMode;
+use rsbts::Timestamp;
 
 fn run(config: &Path, arguments: &[&str]) -> std::io::Result<Output> {
     Command::new(env!("CARGO_BIN_EXE_rsbts"))
@@ -44,11 +44,11 @@ fn invalid_schedule_dates_do_not_persist() -> Result<(), Box<dyn std::error::Err
     let temporary = tempfile::tempdir()?;
     let library = Library::open(&temporary.path().join("library.db"))?;
     for (seconds, first) in [
-        (0, Utc::now()),
-        (9_223_372_036_854_775_807, Utc::now()),
-        (u64::MAX, Utc::now()),
-        (10_000_000_000_000, Utc::now()),
-        (1, DateTime::<Utc>::MAX_UTC),
+        (0, Timestamp::now()),
+        (9_223_372_036_854_775_807, Timestamp::now()),
+        (u64::MAX, Timestamp::now()),
+        (10_000_000_000_000, Timestamp::now()),
+        (1, Timestamp::MAX),
     ] {
         assert!(
             library
@@ -58,7 +58,7 @@ fn invalid_schedule_dates_do_not_persist() -> Result<(), Box<dyn std::error::Err
         );
         assert!(library.fixity_schedules_page(None, 10)?.is_empty());
     }
-    let now = Utc::now();
+    let now = Timestamp::now();
     let id = library.schedule_fixity(FixityMode::Quick, Duration::from_secs(60), now)?;
     assert_eq!(library.plan_due_fixity(now, 10)?.len(), 1);
     assert_eq!(
@@ -67,7 +67,7 @@ fn invalid_schedule_dates_do_not_persist() -> Result<(), Box<dyn std::error::Err
     );
     let schedules = library.fixity_schedules_page(None, 10)?;
     assert_eq!(schedules[0].id(), &id);
-    assert_eq!((schedules[0].next_run_at() - now).num_seconds(), 60);
+    assert_eq!((schedules[0].next_run_at() - now).as_secs(), 60);
     Ok(())
 }
 
@@ -82,8 +82,8 @@ fn invalid_stored_intervals_fail_without_panicking_or_partial_plans(
         "[library]\ndirectory = 'organized'\ndatabase = 'library.db'\n",
     )?;
     let library = Library::open(&database)?;
-    let earlier = "2020-01-01T00:00:00+00:00".parse::<DateTime<Utc>>()?;
-    let later = "2021-01-01T00:00:00+00:00".parse::<DateTime<Utc>>()?;
+    let earlier = "2020-01-01T00:00:00+00:00".parse::<Timestamp>()?;
+    let later = "2021-01-01T00:00:00+00:00".parse::<Timestamp>()?;
     library.schedule_fixity(FixityMode::Quick, Duration::from_secs(60), earlier)?;
     let invalid = library.schedule_fixity(FixityMode::Quick, Duration::from_secs(60), later)?;
     drop(library);
@@ -112,6 +112,6 @@ fn invalid_stored_intervals_fail_without_panicking_or_partial_plans(
 
     let library = Library::open(&database)?;
     library.set_fixity_schedule_enabled(&invalid, false)?;
-    assert_eq!(library.plan_due_fixity(Utc::now(), 10)?.len(), 1);
+    assert_eq!(library.plan_due_fixity(Timestamp::now(), 10)?.len(), 1);
     Ok(())
 }

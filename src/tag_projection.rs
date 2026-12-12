@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -227,7 +227,10 @@ impl Library {
         self.approve_durable_plan(plan.id())?;
         let changed = self.conn.execute(
             "UPDATE projection_plans SET approved_at = ?2 WHERE id = ?1 AND approved_at IS NULL",
-            params![plan.id().as_str(), Utc::now().to_rfc3339()],
+            params![
+                plan.id().as_str(),
+                crate::format_timestamp(Timestamp::now())
+            ],
         )?;
         if changed == 1 {
             Ok(())
@@ -492,7 +495,7 @@ impl<'a> TagProjectionExecutor<'a> {
         after: &TagSnapshot,
     ) -> Result<()> {
         let metadata = root.entry_metadata(&plan.path)?;
-        let mtime: DateTime<Utc> = metadata.modified()?.into();
+        let mtime: Timestamp = crate::timestamp::file_timestamp(metadata.modified()?)?;
         let transaction = self.library.conn.transaction()?;
         let changed = transaction.execute(
             "UPDATE assets
@@ -505,11 +508,11 @@ impl<'a> TagProjectionExecutor<'a> {
                 digests.byte_size(),
                 digests.blake3(),
                 digests.sha256(),
-                mtime.to_rfc3339(),
+                crate::format_timestamp(mtime),
                 identity,
                 serde_json::to_string(media)?,
                 essence,
-                Utc::now().to_rfc3339(),
+                crate::format_timestamp(Timestamp::now()),
                 plan.asset_id,
                 plan.source_identity,
             ],
@@ -522,12 +525,16 @@ impl<'a> TagProjectionExecutor<'a> {
         transaction.execute(
             "UPDATE items SET file_size = ?1, mtime = ?2
              WHERE id IN (SELECT item_id FROM item_assets WHERE asset_id = ?3)",
-            params![digests.byte_size(), mtime.to_rfc3339(), plan.asset_id],
+            params![
+                digests.byte_size(),
+                crate::format_timestamp(mtime),
+                plan.asset_id
+            ],
         )?;
         transaction.execute(
             "UPDATE operation_journal SET state = 'db-committed', updated_at = ?2
              WHERE id = ?1",
-            params![operation_id, Utc::now().to_rfc3339()],
+            params![operation_id, crate::format_timestamp(Timestamp::now())],
         )?;
         transaction.execute(
             "UPDATE asset_projection_steps
@@ -551,7 +558,11 @@ impl<'a> TagProjectionExecutor<'a> {
              SET state = 'complete', progress_current = 1, resume_cursor = ?2,
                  updated_at = ?3, completed_at = ?3
              WHERE id = ?1 AND state = 'running'",
-            params![plan.id().as_str(), plan.asset_id, Utc::now().to_rfc3339()],
+            params![
+                plan.id().as_str(),
+                plan.asset_id,
+                crate::format_timestamp(Timestamp::now())
+            ],
         )?;
         transaction.commit()?;
         failpoints::hit("db.tag-projection-commit")?;
@@ -626,7 +637,7 @@ fn sibling_path(path: &Path, operation: uuid::Uuid, role: &str) -> Result<PathBu
 #[cfg(all(test, any(target_os = "linux", target_os = "android")))]
 mod tests {
     use super::*;
-    use chrono::Utc;
+    use jiff::Timestamp;
     use lofty::config::WriteOptions;
     use lofty::file::{AudioFile, TaggedFileExt};
     use lofty::probe::Probe;
@@ -687,7 +698,7 @@ mod tests {
             year: Some(2024),
             artpath: None,
             external_id: None,
-            added: Utc::now(),
+            added: Timestamp::now(),
             extended: crate::ExtendedMetadata::default(),
         };
         let item = Item {
@@ -708,8 +719,8 @@ mod tests {
             file_size: Some(metadata.len()),
             track_external_id: None,
             release_external_id: None,
-            added: Utc::now(),
-            mtime: metadata.modified()?.into(),
+            added: Timestamp::now(),
+            mtime: crate::timestamp::file_timestamp(metadata.modified()?)?,
             singleton: false,
             extended: crate::ExtendedMetadata::default(),
         };

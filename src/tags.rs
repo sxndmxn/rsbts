@@ -3,7 +3,7 @@ use std::io::BufReader;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
-use chrono::Utc;
+use jiff::Timestamp;
 use lofty::aac::AacFile;
 use lofty::ape::{ApeFile, ApeTag, APE_PICTURE_TYPES};
 use lofty::config::{ParseOptions, WriteOptions};
@@ -1537,7 +1537,7 @@ fn read_tags_with_title_fallback(path: &Path, fallback_title: Option<&str>) -> R
             path.display()
         )));
     }
-    let mtime = metadata.modified()?.into();
+    let mtime = crate::timestamp::file_timestamp(metadata.modified()?)?;
     let file_size = metadata.len();
 
     let (
@@ -1645,7 +1645,7 @@ fn read_tags_with_title_fallback(path: &Path, fallback_title: Option<&str>) -> R
         file_size: Some(file_size),
         track_external_id,
         release_external_id,
-        added: Utc::now(),
+        added: Timestamp::now(),
         mtime,
         singleton: false,
         extended,

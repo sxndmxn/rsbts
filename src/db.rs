@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use rusqlite::types::{Type, Value};
 use rusqlite::{params, params_from_iter, Connection, OptionalExtension, Transaction};
 
@@ -335,7 +335,7 @@ struct PreparedAsset {
     byte_size: Option<u64>,
     blake3: Option<String>,
     sha256: Option<String>,
-    mtime: Option<DateTime<Utc>>,
+    mtime: Option<Timestamp>,
     entry_identity: Option<String>,
     media_json: Option<String>,
     audio_essence_hash: Option<String>,
@@ -671,7 +671,9 @@ impl Library {
                 });
             }
             if let Some(expected) = expected_mtime {
-                let actual = DateTime::<Utc>::from(entry_metadata.modified()?).to_rfc3339();
+                let actual = crate::format_timestamp(crate::timestamp::file_timestamp(
+                    entry_metadata.modified()?,
+                )?);
                 if actual != expected {
                     issues.push(AuditIssue::AssetMtimeMismatch {
                         asset_id: asset_id.clone(),
@@ -1028,7 +1030,7 @@ impl Library {
                 "UPDATE items SET file_size = ?1, mtime = ?2 WHERE id = ?3",
                 params![
                     asset.byte_size,
-                    asset.mtime.map(|mtime| mtime.to_rfc3339()),
+                    asset.mtime.map(crate::format_timestamp),
                     item_id,
                 ],
             )?;
@@ -1156,22 +1158,10 @@ impl Library {
                 "UPDATE items SET title=?1, artist=?2, album=?3, albumartist=?4, genre=?5,
                  year=?6, track=?7, disc=?8, format=?9, bitrate=?10, length=?11,
                  file_size=?12, mtime=?13,
-                 mb_trackid=CASE
-                     WHEN title IS ?1 AND artist IS ?2 AND track IS ?7 AND disc IS ?8
-                     THEN mb_trackid ELSE NULL END,
-                 external_track_id=CASE
-                     WHEN title IS ?1 AND artist IS ?2 AND track IS ?7 AND disc IS ?8
-                     THEN external_track_id ELSE NULL END,
-                 mb_albumid=CASE
-                     WHEN album IS ?3
-                          AND COALESCE(albumartist, artist) IS COALESCE(?4, ?2)
-                          AND year IS ?6
-                     THEN mb_albumid ELSE NULL END,
-                 external_release_id=CASE
-                     WHEN album IS ?3
-                          AND COALESCE(albumartist, artist) IS COALESCE(?4, ?2)
-                          AND year IS ?6
-                     THEN external_release_id ELSE NULL END
+                 mb_trackid=CASE WHEN ?15 THEN NULL ELSE mb_trackid END,
+                 external_track_id=CASE WHEN ?15 THEN NULL ELSE external_track_id END,
+                 mb_albumid=CASE WHEN ?16 THEN NULL ELSE mb_albumid END,
+                 external_release_id=CASE WHEN ?16 THEN NULL ELSE external_release_id END
                  WHERE id=?14",
                 params![
                     item.title,
@@ -1186,8 +1176,10 @@ impl Library {
                     item.bitrate,
                     item.length,
                     item.file_size,
-                    item.mtime.to_rfc3339(),
+                    crate::format_timestamp(item.mtime),
                     id,
+                    track_identity_changed,
+                    release_identity_changed,
                 ],
             )? != 1
             {
@@ -1552,7 +1544,7 @@ impl Library {
 
     pub(crate) fn retained_removals_before(
         &self,
-        completed_before: DateTime<Utc>,
+        completed_before: Timestamp,
     ) -> Result<Vec<RetainedJournalFile>> {
         const MAXIMUM: usize = 9_999;
         let mut statement = self.conn.prepare(
@@ -1576,23 +1568,26 @@ impl Library {
              ORDER BY oj.completed_at, oj.id, of.ordinal LIMIT ?2",
         )?;
         let files = statement
-            .query_map(params![completed_before.to_rfc3339(), MAXIMUM + 1], |row| {
-                Ok(RetainedJournalFile {
-                    operation_id: row.get(0)?,
-                    ordinal: row.get(1)?,
-                    file: JournalFile {
-                        source: PathBuf::from(row.get::<_, String>(2)?),
-                        staged: PathBuf::from(row.get::<_, String>(3)?),
-                        destination: PathBuf::from(row.get::<_, String>(4)?),
-                        content_hash: row.get(5)?,
-                        sha256: row.get(6)?,
-                        source_identity: row.get(7)?,
-                        owned_identity: row.get(8)?,
-                        role: row.get(9)?,
-                        state: row.get(10)?,
-                    },
-                })
-            })?
+            .query_map(
+                params![crate::format_timestamp(completed_before), MAXIMUM + 1],
+                |row| {
+                    Ok(RetainedJournalFile {
+                        operation_id: row.get(0)?,
+                        ordinal: row.get(1)?,
+                        file: JournalFile {
+                            source: PathBuf::from(row.get::<_, String>(2)?),
+                            staged: PathBuf::from(row.get::<_, String>(3)?),
+                            destination: PathBuf::from(row.get::<_, String>(4)?),
+                            content_hash: row.get(5)?,
+                            sha256: row.get(6)?,
+                            source_identity: row.get(7)?,
+                            owned_identity: row.get(8)?,
+                            role: row.get(9)?,
+                            state: row.get(10)?,
+                        },
+                    })
+                },
+            )?
             .collect::<std::result::Result<Vec<_>, _>>()?;
         if files.len() > MAXIMUM {
             return Err(Error::Query(format!(
@@ -1726,7 +1721,7 @@ impl Library {
         decision: Option<&serde_json::Value>,
     ) -> Result<String> {
         let id = uuid::Uuid::new_v4().to_string();
-        let now = Utc::now().to_rfc3339();
+        let now = crate::format_timestamp(Timestamp::now());
         let transaction = self.conn.unchecked_transaction()?;
         transaction.execute(
             "INSERT INTO operation_journal
@@ -1808,7 +1803,7 @@ impl Library {
         let changed = self.conn.execute(
             "UPDATE operation_journal
              SET state = ?1, updated_at = ?2, error = ?3 WHERE id = ?4",
-            params![state, Utc::now().to_rfc3339(), error, id],
+            params![state, crate::format_timestamp(Timestamp::now()), error, id],
         )?;
         require_journal_row(changed, "operation state")?;
         failpoints::hit("db.operation-state")
@@ -1823,7 +1818,7 @@ impl Library {
                  END,
                  error = ?2, updated_at = ?3
              WHERE id = ?1",
-            params![id, error, Utc::now().to_rfc3339()],
+            params![id, error, crate::format_timestamp(Timestamp::now())],
         )?;
         require_journal_row(changed, "operation failure")?;
         failpoints::hit("db.operation-failure")
@@ -2013,7 +2008,7 @@ impl Library {
         let changed = transaction.execute(
             "UPDATE operation_journal SET state = 'db-committed', updated_at = ?1
              WHERE id = ?2",
-            params![Utc::now().to_rfc3339(), operation_id],
+            params![crate::format_timestamp(Timestamp::now()), operation_id],
         )?;
         require_journal_row(changed, "import commit")?;
         transaction.commit()?;
@@ -2035,7 +2030,7 @@ impl Library {
                      verification_state = CASE WHEN ?1 IS NULL THEN verification_state ELSE 'missing' END,
                      last_verified_at = ?2
                  WHERE id IN (SELECT asset_id FROM item_assets WHERE item_id = ?3)",
-                params![operation_id, Utc::now().to_rfc3339(), id],
+                params![operation_id, crate::format_timestamp(Timestamp::now()), id],
             )?;
             if transaction.execute(
                 "DELETE FROM items WHERE id = ?1 AND path = ?2",
@@ -2059,7 +2054,7 @@ impl Library {
                      SELECT 1 FROM items i WHERE i.album_id = aa.album_id
                  )
              )",
-            params![operation_id, Utc::now().to_rfc3339()],
+            params![operation_id, crate::format_timestamp(Timestamp::now())],
         )?;
         transaction.execute(
             "DELETE FROM albums WHERE NOT EXISTS(
@@ -2072,7 +2067,7 @@ impl Library {
             let changed = transaction.execute(
                 "UPDATE operation_journal SET state = 'db-committed', updated_at = ?1
                  WHERE id = ?2",
-                params![Utc::now().to_rfc3339(), operation_id],
+                params![crate::format_timestamp(Timestamp::now()), operation_id],
             )?;
             require_journal_row(changed, "removal commit")?;
         }
@@ -2117,10 +2112,10 @@ impl Library {
                 prepared.byte_size,
                 prepared.blake3,
                 prepared.sha256,
-                prepared.mtime.map(|mtime| mtime.to_rfc3339()),
+                prepared.mtime.map(crate::format_timestamp),
                 prepared.entry_identity,
                 prepared.verification_state,
-                Utc::now().to_rfc3339(),
+                crate::format_timestamp(Timestamp::now()),
                 source,
                 item_id,
             ],
@@ -2142,7 +2137,7 @@ impl Library {
         let changed = transaction.execute(
             "UPDATE operation_journal SET state = 'db-committed', updated_at = ?1
              WHERE id = ?2",
-            params![Utc::now().to_rfc3339(), operation_id],
+            params![crate::format_timestamp(Timestamp::now()), operation_id],
         )?;
         require_journal_row(changed, "move commit")?;
         transaction.commit()?;
@@ -2150,7 +2145,7 @@ impl Library {
     }
 
     pub(crate) fn complete_operation(&self, id: &str) -> Result<()> {
-        let now = Utc::now().to_rfc3339();
+        let now = crate::format_timestamp(Timestamp::now());
         let changed = self.conn.execute(
             "UPDATE operation_journal
              SET state = 'complete', updated_at = ?1, completed_at = ?1, error = NULL
@@ -2211,7 +2206,7 @@ impl Library {
 
     fn finish_recovered_operation(&self, operation: &PendingOperation) -> Result<()> {
         let committed = matches!(operation.state.as_str(), "db-committed" | "cleanup-pending");
-        let now = Utc::now().to_rfc3339();
+        let now = crate::format_timestamp(Timestamp::now());
         let transaction = self.conn.unchecked_transaction()?;
         if operation.kind == OperationKind::PurgeDelete && committed {
             for file in &operation.files {
@@ -2821,7 +2816,7 @@ fn find_or_insert_album(transaction: &Transaction<'_>, album: &Album) -> Result<
             album.year,
             artpath,
             musicbrainz_id(album.external_id.as_ref()),
-            album.added.to_rfc3339(),
+            crate::format_timestamp(album.added),
             provider,
             external_id,
         ],
@@ -2871,8 +2866,8 @@ fn insert_item(transaction: &Transaction<'_>, item: &Item, album_id: Option<i64>
             item.length,
             musicbrainz_id(item.track_external_id.as_ref()),
             musicbrainz_id(item.release_external_id.as_ref()),
-            item.added.to_rfc3339(),
-            item.mtime.to_rfc3339(),
+            crate::format_timestamp(item.added),
+            crate::format_timestamp(item.mtime),
             item.file_size,
             provider,
             item.track_external_id.as_ref().map(|id| id.value.as_str()),
@@ -3226,7 +3221,7 @@ fn ensure_normalized_album(
         return Ok(release_id);
     }
 
-    let now = Utc::now().to_rfc3339();
+    let now = crate::format_timestamp(Timestamp::now());
     let release_group_id = uuid::Uuid::new_v4().to_string();
     let release_id = uuid::Uuid::new_v4().to_string();
     let release_date = album.year.map(|year| format!("{year:04}"));
@@ -3321,7 +3316,7 @@ fn ensure_normalized_item(
         None
     }
     .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-    let now = Utc::now().to_rfc3339();
+    let now = crate::format_timestamp(Timestamp::now());
     transaction.execute(
         "INSERT OR IGNORE INTO recordings
          (id, title, duration_ms, created_at, updated_at)
@@ -3433,7 +3428,7 @@ fn ensure_normalized_singleton(
         None
     }
     .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-    let now = Utc::now().to_rfc3339();
+    let now = crate::format_timestamp(Timestamp::now());
     transaction.execute(
         "INSERT OR IGNORE INTO recordings
          (id, title, duration_ms, created_at, updated_at)
@@ -3503,7 +3498,7 @@ fn attach_single_artist_credit(
         )
         .optional()?
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-    let now = Utc::now().to_rfc3339();
+    let now = crate::format_timestamp(Timestamp::now());
     transaction.execute(
         "INSERT OR IGNORE INTO artists (id, name, created_at, updated_at)
          VALUES (?1, ?2, ?3, ?3)",
@@ -3537,7 +3532,7 @@ fn insert_local_claim(
     value: &str,
 ) -> Result<()> {
     let claim_id = uuid::Uuid::new_v4().to_string();
-    let now = Utc::now().to_rfc3339();
+    let now = crate::format_timestamp(Timestamp::now());
     let value_json = serde_json::to_string(value)?;
     transaction.execute(
         "INSERT INTO metadata_claims
@@ -3630,7 +3625,7 @@ fn prepare_asset(path: &Path, role: &'static str) -> Result<PreparedAsset> {
         byte_size: Some(digests.byte_size()),
         blake3: Some(digests.blake3().to_string()),
         sha256: Some(digests.sha256().to_string()),
-        mtime: Some(after.modified()?.into()),
+        mtime: Some(crate::timestamp::file_timestamp(after.modified()?)?),
         entry_identity: Some(file_identity(&after)),
         media_json,
         audio_essence_hash,
@@ -3654,7 +3649,7 @@ fn find_or_insert_root(transaction: &Transaction<'_>, root: Option<&Path>) -> Re
         return Ok(id);
     }
     let id = uuid::Uuid::new_v4().to_string();
-    let now = Utc::now().to_rfc3339();
+    let now = crate::format_timestamp(Timestamp::now());
     let capabilities = RootCapabilities::detect(root)?;
     capabilities.require_safe_mutation()?;
     let capabilities_json = serde_json::to_string(&capabilities)?;
@@ -3697,7 +3692,7 @@ fn insert_asset(
         None => asset.path.as_path(),
     };
     let relative = path_to_storage(relative)?;
-    let now = Utc::now().to_rfc3339();
+    let now = crate::format_timestamp(Timestamp::now());
     transaction.execute(
         "INSERT INTO assets
          (id, root_id, relative_path, absolute_path, role, managed,
@@ -3716,7 +3711,7 @@ fn insert_asset(
             asset.blake3,
             asset.sha256,
             asset.audio_essence_hash,
-            asset.mtime.map(|mtime| mtime.to_rfc3339()),
+            asset.mtime.map(crate::format_timestamp),
             asset.entry_identity,
             asset.media_json,
             now,
@@ -3840,7 +3835,7 @@ fn update_asset(
         None => asset.path.as_path(),
     };
     let relative = path_to_storage(relative)?;
-    let now = Utc::now().to_rfc3339();
+    let now = crate::format_timestamp(Timestamp::now());
     let changed = transaction.execute(
         "UPDATE assets
          SET root_id = ?1, relative_path = ?2, absolute_path = ?3, role = ?4,
@@ -3859,7 +3854,7 @@ fn update_asset(
             asset.blake3,
             asset.sha256,
             asset.audio_essence_hash,
-            asset.mtime.map(|mtime| mtime.to_rfc3339()),
+            asset.mtime.map(crate::format_timestamp),
             asset.entry_identity,
             asset.media_json,
             now,
@@ -3957,14 +3952,14 @@ fn external_id(provider: Option<&str>, value: Option<String>, kind: &str) -> Opt
     })
 }
 
-fn parse_datetime(value: &str) -> rusqlite::Result<DateTime<Utc>> {
-    DateTime::parse_from_rfc3339(value)
-        .map(|datetime| datetime.with_timezone(&Utc))
+fn parse_datetime(value: &str) -> rusqlite::Result<Timestamp> {
+    value
+        .parse::<Timestamp>()
         .map_err(|error| rusqlite::Error::FromSqlConversionFailure(0, Type::Text, Box::new(error)))
 }
 
 fn valid_datetime(value: &str) -> bool {
-    DateTime::parse_from_rfc3339(value).is_ok()
+    value.parse::<Timestamp>().is_ok()
 }
 
 fn require_journal_row(changed: usize, action: &str) -> Result<()> {
@@ -4668,21 +4663,9 @@ fn hash_os_string(value: &Path) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::cell::RefCell;
+    use crate::sql_trace::{start_trace, stop_trace};
 
     use super::*;
-
-    thread_local! {
-        static TRACED_SQL: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
-    }
-
-    fn trace_sql(sql: &str) {
-        TRACED_SQL.with(|statements| statements.borrow_mut().push(sql.to_string()));
-    }
-
-    fn take_traced_sql() -> Vec<String> {
-        TRACED_SQL.with(|statements| std::mem::take(&mut *statements.borrow_mut()))
-    }
 
     fn recovery_plan_fixture(
         kind: OperationKind,
@@ -4927,12 +4910,11 @@ mod tests {
                     '2024-01-01T00:00:00Z', '2024-01-01T00:00:00Z'
              FROM records;",
         )?;
-        library.conn.trace(Some(trace_sql));
+        start_trace(&mut library.conn)?;
         let items = library.query_items(&Query::parse("title:=Target")?)?;
-        library.conn.trace(None);
+        let statements = stop_trace(&mut library.conn)?;
 
         assert_eq!(items.len(), 1);
-        let statements = take_traced_sql();
         assert!(
             statements.len() <= 4,
             "small exact query executed {} statements: {statements:#?}",
@@ -4975,16 +4957,14 @@ mod tests {
                     'quarantined' FROM records",
             [FILES],
         )?;
-        drop(take_traced_sql());
-        library.conn.trace(Some(trace_sql));
-        let selected = library.retained_removals_before(Utc::now())?;
-        library.conn.trace(None);
+        start_trace(&mut library.conn)?;
+        let selected = library.retained_removals_before(Timestamp::now())?;
+        let statements = stop_trace(&mut library.conn)?;
         assert_eq!(selected.len(), 1_999);
         assert_eq!(selected[0].ordinal, 2);
 
-        let traced = take_traced_sql();
-        assert_eq!(traced.len(), 1);
-        let mut measured = library.conn.prepare(&traced[0])?;
+        assert_eq!(statements.len(), 1);
+        let mut measured = library.conn.prepare(&statements[0])?;
         let count = measured
             .query_map([], |_row| Ok(()))?
             .try_fold(0, |count, row| row.map(|()| count + 1))?;
@@ -5051,7 +5031,7 @@ mod tests {
         source.execute(
             "INSERT INTO operation_journal (id, kind, state, created_at, updated_at)
              VALUES ('snapshot-import', 'import-copy', 'staging', ?1, ?1)",
-            [Utc::now().to_rfc3339()],
+            [crate::format_timestamp(Timestamp::now())],
         )?;
         source.execute(
             "INSERT INTO operation_files
@@ -5190,7 +5170,7 @@ mod tests {
             year: None,
             artpath: None,
             external_id: None,
-            added: Utc::now(),
+            added: Timestamp::now(),
             extended: crate::ExtendedMetadata::default(),
         };
         let item = Item {
@@ -5211,8 +5191,8 @@ mod tests {
             file_size: None,
             track_external_id: None,
             release_external_id: None,
-            added: Utc::now(),
-            mtime: Utc::now(),
+            added: Timestamp::now(),
+            mtime: Timestamp::now(),
             singleton: false,
             extended: crate::ExtendedMetadata::default(),
         };
@@ -5240,7 +5220,7 @@ mod tests {
             year: None,
             artpath: None,
             external_id: None,
-            added: Utc::now(),
+            added: Timestamp::now(),
             extended: crate::ExtendedMetadata::default(),
         };
         let item = Item {
@@ -5261,8 +5241,8 @@ mod tests {
             file_size: Some(14),
             track_external_id: None,
             release_external_id: None,
-            added: Utc::now(),
-            mtime: Utc::now(),
+            added: Timestamp::now(),
+            mtime: Timestamp::now(),
             singleton: false,
             extended: crate::ExtendedMetadata::default(),
         };
@@ -5342,7 +5322,7 @@ mod tests {
             year: None,
             artpath: None,
             external_id: None,
-            added: Utc::now(),
+            added: Timestamp::now(),
             extended: crate::ExtendedMetadata::default(),
         };
         let item = Item {
@@ -5363,8 +5343,8 @@ mod tests {
             file_size: Some(1),
             track_external_id: None,
             release_external_id: None,
-            added: Utc::now(),
-            mtime: Utc::now(),
+            added: Timestamp::now(),
+            mtime: Timestamp::now(),
             singleton: false,
             extended: crate::ExtendedMetadata::default(),
         };
@@ -6647,7 +6627,7 @@ mod tests {
                 kind: "release".into(),
                 value: "release".into(),
             }),
-            added: Utc::now(),
+            added: Timestamp::now(),
             extended: crate::ExtendedMetadata::default(),
         };
         let item = Item {
@@ -6676,8 +6656,8 @@ mod tests {
                 kind: "release".into(),
                 value: "release".into(),
             }),
-            added: Utc::now(),
-            mtime: Utc::now(),
+            added: Timestamp::now(),
+            mtime: Timestamp::now(),
             singleton: false,
             extended: crate::ExtendedMetadata::default(),
         };

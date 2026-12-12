@@ -416,6 +416,9 @@ an assumed dialect.
 
 ## Library API
 
+Version 0.5 uses `rsbts::Timestamp` for UTC timestamps.
+See the [migration instructions for Rust callers](docs/api-compatibility.md#migration-from-04-to-05).
+
 The crate exposes typed queries, validated invariant newtypes, normalized
 catalog entities and claims, provider jobs, durable plans and events, roots and
 capabilities, projection executors, paged fixity, preservation workflows, and

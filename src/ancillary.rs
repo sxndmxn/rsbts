@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-use chrono::Utc;
+use jiff::Timestamp;
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -397,8 +397,7 @@ impl Library {
         journals: &[JournalFile],
     ) -> Result<AncillaryImportReceipt> {
         self.set_operation_state(operation, "staging", None)?;
-        let mut identities: Vec<(String, chrono::DateTime<Utc>)> =
-            Vec::with_capacity(plan.files.len());
+        let mut identities: Vec<(String, Timestamp)> = Vec::with_capacity(plan.files.len());
         for (ordinal, (file, journal)) in plan.files.iter().zip(journals).enumerate() {
             root.create_parent_all(&journal.staged)?;
             root.copy_new_observed(&file.source, &journal.staged, |metadata| {
@@ -444,14 +443,17 @@ impl Library {
                     file.asset_id,
                 ],
             )?;
-            identities.push((identity, metadata.modified()?.into()));
+            identities.push((
+                identity,
+                crate::timestamp::file_timestamp(metadata.modified()?)?,
+            ));
         }
         self.set_operation_state(operation, "publishing", None)?;
         for (ordinal, journal) in journals.iter().enumerate() {
             root.rename_noreplace(&journal.staged, &journal.destination)?;
             self.set_file_state(operation, ordinal, "published")?;
         }
-        let now = Utc::now().to_rfc3339();
+        let now = crate::format_timestamp(Timestamp::now());
         let transaction = self.conn.unchecked_transaction()?;
         for (file, (identity, mtime)) in plan.files.iter().zip(&identities) {
             transaction.execute(
@@ -470,7 +472,7 @@ impl Library {
                     file.byte_size,
                     file.blake3,
                     file.sha256,
-                    mtime.to_rfc3339(),
+                    crate::format_timestamp(*mtime),
                     identity,
                     now
                 ],

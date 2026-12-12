@@ -1,6 +1,6 @@
-use chrono::Utc;
 use rsbts::catalog::DataLicense;
 use rsbts::db::Library;
+use rsbts::Timestamp;
 use rusqlite::{params, Connection};
 use serde_json::json;
 
@@ -9,7 +9,7 @@ fn stale_completion_cannot_complete_a_reclaimed_attempt() -> Result<(), Box<dyn 
 {
     let mut library = Library::open_in_memory()?;
     let request = json!({"release": "generated-fixture"});
-    let id = library.enqueue_provider_job("test", "lookup-release", &request, Utc::now())?;
+    let id = library.enqueue_provider_job("test", "lookup-release", &request, Timestamp::now())?;
     let original = library.claim_provider_job("test")?.ok_or("missing job")?;
     let stale = original.clone();
     library.recover_pending()?;
@@ -33,7 +33,7 @@ fn stale_completion_cannot_complete_a_reclaimed_attempt() -> Result<(), Box<dyn 
     library.complete_provider_job(&current, snapshot.id().as_str())?;
     assert!(library.claim_provider_job("test")?.is_none());
     assert_eq!(
-        library.enqueue_provider_job("test", "lookup-release", &request, Utc::now())?,
+        library.enqueue_provider_job("test", "lookup-release", &request, Timestamp::now())?,
         id
     );
     Ok(())
@@ -47,7 +47,7 @@ fn stale_failure_cannot_change_a_reclaimed_attempt() -> Result<(), Box<dyn std::
             "test",
             "lookup-release",
             &json!({"release": "generated-fixture"}),
-            Utc::now(),
+            Timestamp::now(),
         )?;
         let original = library.claim_provider_job("test")?.ok_or("missing job")?;
         let stale = original.clone();
@@ -72,7 +72,7 @@ fn exhausted_attempt_counter_does_not_claim_the_job() -> Result<(), Box<dyn std:
     let temporary = tempfile::tempdir()?;
     let database = temporary.path().join("library.db");
     let library = Library::open(&database)?;
-    let id = library.enqueue_provider_job("test", "lookup", &json!({}), Utc::now())?;
+    let id = library.enqueue_provider_job("test", "lookup", &json!({}), Timestamp::now())?;
     let connection = Connection::open(&database)?;
     connection.execute(
         "UPDATE provider_jobs SET attempt_count = ?1 WHERE id = ?2",
@@ -97,7 +97,7 @@ fn last_supported_attempt_can_complete() -> Result<(), Box<dyn std::error::Error
     let temporary = tempfile::tempdir()?;
     let database = temporary.path().join("library.db");
     let library = Library::open(&database)?;
-    let id = library.enqueue_provider_job("test", "lookup", &json!({}), Utc::now())?;
+    let id = library.enqueue_provider_job("test", "lookup", &json!({}), Timestamp::now())?;
     let connection = Connection::open(&database)?;
     connection.execute(
         "UPDATE provider_jobs SET attempt_count = ?1 WHERE id = ?2",
@@ -128,7 +128,7 @@ fn invalid_stored_fields_do_not_claim_the_job() -> Result<(), Box<dyn std::error
         let temporary = tempfile::tempdir()?;
         let database = temporary.path().join("library.db");
         let library = Library::open(&database)?;
-        library.enqueue_provider_job("test", "lookup", &json!({}), Utc::now())?;
+        library.enqueue_provider_job("test", "lookup", &json!({}), Timestamp::now())?;
         let connection = Connection::open(&database)?;
         connection.execute(update, [])?;
 

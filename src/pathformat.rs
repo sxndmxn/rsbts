@@ -315,7 +315,7 @@ fn sanitize_substitution(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::Utc;
+    use jiff::Timestamp;
     use proptest::prelude::*;
 
     fn test_item() -> Item {
@@ -337,8 +337,8 @@ mod tests {
             file_size: Some(1),
             track_external_id: None,
             release_external_id: None,
-            added: Utc::now(),
-            mtime: Utc::now(),
+            added: Timestamp::now(),
+            mtime: Timestamp::now(),
             singleton: false,
             extended: crate::ExtendedMetadata::default(),
         }

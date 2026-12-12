@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use chrono::{DateTime, TimeDelta, Utc};
+use jiff::{SignedDuration, Timestamp};
 use rusqlite::{params, Transaction};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -83,18 +83,15 @@ pub struct FixitySchedule {
     mode: FixityMode,
     interval_seconds: u64,
     enabled: bool,
-    next_run_at: DateTime<Utc>,
+    next_run_at: Timestamp,
     last_plan_id: Option<PlanId>,
-    last_completed_at: Option<DateTime<Utc>>,
+    last_completed_at: Option<Timestamp>,
     last_failure_count: Option<u64>,
 }
 
 impl FixitySchedule {
     /// Validate the interval and its next occurrence without opening the library.
-    pub fn validate_interval(
-        interval: std::time::Duration,
-        first_run_at: DateTime<Utc>,
-    ) -> Result<()> {
+    pub fn validate_interval(interval: std::time::Duration, first_run_at: Timestamp) -> Result<()> {
         let seconds = i64::try_from(interval.as_secs()).map_err(|_error| {
             Error::Operation("fixity interval exceeds the supported range".into())
         })?;
@@ -113,7 +110,7 @@ impl FixitySchedule {
     }
 
     #[must_use]
-    pub const fn next_run_at(&self) -> DateTime<Utc> {
+    pub const fn next_run_at(&self) -> Timestamp {
         self.next_run_at
     }
 
@@ -144,8 +141,8 @@ pub struct ScheduledFixityRun {
     state: PlanState,
     checked: u64,
     failures: u64,
-    started_at: DateTime<Utc>,
-    completed_at: Option<DateTime<Utc>>,
+    started_at: Timestamp,
+    completed_at: Option<Timestamp>,
 }
 
 impl ScheduledFixityRun {
@@ -411,12 +408,12 @@ impl Library {
         &self,
         mode: FixityMode,
         interval: std::time::Duration,
-        first_run_at: DateTime<Utc>,
+        first_run_at: Timestamp,
     ) -> Result<FixityScheduleId> {
         FixitySchedule::validate_interval(interval, first_run_at)?;
         let interval_seconds = interval.as_secs();
         let id = FixityScheduleId::new();
-        let now = Utc::now().to_rfc3339();
+        let now = crate::format_timestamp(Timestamp::now());
         self.conn.execute(
             "INSERT INTO fixity_schedules
              (id, mode, interval_seconds, enabled, next_run_at, created_at, updated_at)
@@ -425,7 +422,7 @@ impl Library {
                 id.as_str(),
                 mode.as_str(),
                 interval_seconds,
-                first_run_at.to_rfc3339(),
+                crate::format_timestamp(first_run_at),
                 now
             ],
         )?;
@@ -435,7 +432,11 @@ impl Library {
     pub fn set_fixity_schedule_enabled(&self, id: &FixityScheduleId, enabled: bool) -> Result<()> {
         let changed = self.conn.execute(
             "UPDATE fixity_schedules SET enabled = ?2, updated_at = ?3 WHERE id = ?1",
-            params![id.as_str(), enabled, Utc::now().to_rfc3339()],
+            params![
+                id.as_str(),
+                enabled,
+                crate::format_timestamp(Timestamp::now())
+            ],
         )?;
         if changed == 1 {
             Ok(())
@@ -445,7 +446,7 @@ impl Library {
     }
 
     /// Materialize due schedule occurrences as approved, durable plans.
-    pub fn plan_due_fixity(&self, now: DateTime<Utc>, limit: u32) -> Result<Vec<FixityPlan>> {
+    pub fn plan_due_fixity(&self, now: Timestamp, limit: u32) -> Result<Vec<FixityPlan>> {
         if limit == 0 || limit > 256 {
             return Err(Error::Operation(
                 "due fixity schedule limit must be between 1 and 256".into(),
@@ -464,7 +465,7 @@ impl Library {
                 "scheduled_for": schedule.next_run_at,
             });
             let preview = fixity_preview(schedule.mode, asset_count, true);
-            let timestamp = now.to_rfc3339();
+            let timestamp = crate::format_timestamp(now);
             transaction.execute(
                 "INSERT INTO durable_plans
                  (id, kind, state, request_json, preview_json, progress_total,
@@ -500,10 +501,10 @@ impl Library {
                  WHERE id = ?1 AND enabled = 1 AND next_run_at = ?5",
                 params![
                     schedule.id.as_str(),
-                    next.to_rfc3339(),
+                    crate::format_timestamp(next),
                     plan_id.as_str(),
                     timestamp,
-                    schedule.next_run_at.to_rfc3339()
+                    crate::format_timestamp(schedule.next_run_at)
                 ],
             )?;
             if changed != 1 {
@@ -772,7 +773,7 @@ impl Library {
                         plan.id().as_str(),
                         plan.schedule_id.as_ref().map(FixityScheduleId::as_str),
                         plan.mode.as_str(),
-                        Utc::now().to_rfc3339()
+                        crate::format_timestamp(Timestamp::now())
                     ],
                 )?;
             }
@@ -785,7 +786,7 @@ impl Library {
                         plan.id().as_str(),
                         plan.schedule_id.as_ref().map(FixityScheduleId::as_str),
                         plan.mode.as_str(),
-                        Utc::now().to_rfc3339()
+                        crate::format_timestamp(Timestamp::now())
                     ],
                 )?;
             }
@@ -807,7 +808,7 @@ impl Library {
     }
 
     fn cancel_fixity(&self, plan: &FixityPlan) -> Result<FixityProgress> {
-        let now = Utc::now().to_rfc3339();
+        let now = crate::format_timestamp(Timestamp::now());
         let transaction = self.conn.unchecked_transaction()?;
         transaction.execute(
             "INSERT OR IGNORE INTO fixity_runs
@@ -907,7 +908,7 @@ impl Library {
         complete: bool,
     ) -> Result<FixityProgress> {
         let transaction = self.conn.unchecked_transaction()?;
-        let now = Utc::now().to_rfc3339();
+        let now = crate::format_timestamp(Timestamp::now());
         for (result, observed) in results {
             transaction.execute(
                 "INSERT OR REPLACE INTO fixity_results
@@ -1009,12 +1010,12 @@ struct DueSchedule {
     id: FixityScheduleId,
     mode: FixityMode,
     interval_seconds: i64,
-    next_run_at: DateTime<Utc>,
+    next_run_at: Timestamp,
 }
 
 fn load_due_schedules(
     transaction: &Transaction<'_>,
-    now: DateTime<Utc>,
+    now: Timestamp,
     limit: u32,
 ) -> Result<Vec<DueSchedule>> {
     let mut statement = transaction.prepare(
@@ -1024,7 +1025,7 @@ fn load_due_schedules(
          ORDER BY next_run_at, id LIMIT ?2",
     )?;
     let rows = statement
-        .query_map(params![now.to_rfc3339(), limit], |row| {
+        .query_map(params![crate::format_timestamp(now), limit], |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
@@ -1046,16 +1047,16 @@ fn load_due_schedules(
 }
 
 fn advance_schedule(
-    scheduled: DateTime<Utc>,
+    scheduled: Timestamp,
     interval_seconds: i64,
-    now: DateTime<Utc>,
-) -> Result<DateTime<Utc>> {
+    now: Timestamp,
+) -> Result<Timestamp> {
     if interval_seconds <= 0 {
         return Err(Error::Recovery(
             "fixity schedule contains a non-positive interval".into(),
         ));
     }
-    let elapsed = now.signed_duration_since(scheduled).num_seconds().max(0);
+    let elapsed = now.duration_since(scheduled).as_secs().max(0);
     let steps = elapsed
         .checked_div(interval_seconds)
         .and_then(|value| value.checked_add(1))
@@ -1063,16 +1064,16 @@ fn advance_schedule(
     let seconds = interval_seconds
         .checked_mul(steps)
         .ok_or_else(|| Error::Operation("fixity schedule advance overflowed".into()))?;
-    let duration = TimeDelta::try_seconds(seconds)
-        .ok_or_else(|| Error::Operation("fixity interval exceeds the supported range".into()))?;
     scheduled
-        .checked_add_signed(duration)
-        .ok_or_else(|| Error::Operation("fixity schedule exceeds the supported date range".into()))
+        .checked_add(SignedDuration::from_secs(seconds))
+        .map_err(|_error| {
+            Error::Operation("fixity schedule exceeds the supported date range".into())
+        })
 }
 
-fn parse_timestamp(value: &str) -> Result<DateTime<Utc>> {
-    DateTime::parse_from_rfc3339(value)
-        .map(|timestamp| timestamp.with_timezone(&Utc))
+fn parse_timestamp(value: &str) -> Result<Timestamp> {
+    value
+        .parse::<Timestamp>()
         .map_err(|error| Error::Recovery(format!("invalid stored fixity timestamp: {error}")))
 }
 
@@ -1178,8 +1179,8 @@ fn inspect_asset(asset: &AssetEvidence, mode: FixityMode) -> (FixityResult, Obse
             before
                 .modified()
                 .ok()
-                .map(chrono::DateTime::<Utc>::from)
-                .is_some_and(|actual| actual.to_rfc3339() != mtime)
+                .and_then(|time| Timestamp::try_from(time).ok())
+                .is_none_or(|actual| crate::format_timestamp(actual) != mtime)
         });
     let media_diverged = if asset.role == "audio" || asset.expected_media.is_some() {
         let media = match root
@@ -1299,7 +1300,7 @@ fn inspect_asset(asset: &AssetEvidence, mode: FixityMode) -> (FixityResult, Obse
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::Utc;
+    use jiff::Timestamp;
 
     use crate::db::OperationKind;
     use crate::{Album, AudioFormat, Item};
@@ -1332,7 +1333,7 @@ mod tests {
             year: None,
             artpath: None,
             external_id: None,
-            added: Utc::now(),
+            added: Timestamp::now(),
             extended: crate::ExtendedMetadata::default(),
         };
         let item = Item {
@@ -1353,8 +1354,8 @@ mod tests {
             file_size: Some(metadata.len()),
             track_external_id: None,
             release_external_id: None,
-            added: Utc::now(),
-            mtime: metadata.modified()?.into(),
+            added: Timestamp::now(),
+            mtime: crate::timestamp::file_timestamp(metadata.modified()?)?,
             singleton: false,
             extended: crate::ExtendedMetadata::default(),
         };
@@ -1458,7 +1459,7 @@ mod tests {
         let schedule = library.schedule_fixity(
             FixityMode::Deep,
             std::time::Duration::from_secs(60),
-            Utc::now() + TimeDelta::days(1),
+            Timestamp::now() + SignedDuration::from_hours(24),
         )?;
         let mut serialized = serde_json::to_value(&plan)?;
         serialized["schedule_id"] = json!(schedule);
@@ -1517,7 +1518,7 @@ mod tests {
         let schedule = library.schedule_fixity(
             FixityMode::Deep,
             std::time::Duration::from_secs(60),
-            Utc::now() + TimeDelta::days(1),
+            Timestamp::now() + SignedDuration::from_hours(24),
         )?;
         library.request_plan_cancellation(plan.id())?;
         let mut serialized = serde_json::to_value(&plan)?;
@@ -1582,7 +1583,7 @@ mod tests {
     #[test]
     fn cancelled_fixity_rejects_repeated_execution_without_history_changes() -> Result<()> {
         let library = Library::open_in_memory()?;
-        let now = Utc::now();
+        let now = Timestamp::now();
         let schedule =
             library.schedule_fixity(FixityMode::Deep, std::time::Duration::from_secs(60), now)?;
         let plans = library.plan_due_fixity(now, 1)?;
@@ -1612,7 +1613,7 @@ mod tests {
         let schedule = library.schedule_fixity(
             FixityMode::Quick,
             std::time::Duration::from_secs(60),
-            Utc::now(),
+            Timestamp::now(),
         )?;
         let id = uuid::Uuid::parse_str(schedule.as_str())
             .map_err(|error| Error::Operation(error.to_string()))?;
@@ -1700,11 +1701,11 @@ mod tests {
     #[test]
     fn scheduled_fixity_materializes_once_and_preserves_run_history() -> Result<()> {
         let library = Library::open_in_memory()?;
-        let now = Utc::now();
+        let now = Timestamp::now();
         let schedule_id = library.schedule_fixity(
             FixityMode::Deep,
             std::time::Duration::from_secs(3_600),
-            now - TimeDelta::hours(2),
+            now - SignedDuration::from_hours(2),
         )?;
 
         let plans = library.plan_due_fixity(now, 10)?;

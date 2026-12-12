@@ -2,8 +2,8 @@
 
 use std::path::{Path, PathBuf};
 
-use chrono::Utc;
-use rusqlite::{Connection, DatabaseName, TransactionBehavior};
+use jiff::Timestamp;
+use rusqlite::{Connection, TransactionBehavior};
 
 use crate::{Error, Result};
 
@@ -478,9 +478,13 @@ fn create_verified_backup(conn: &Connection, database_path: &Path) -> Result<Pat
         .file_name()
         .and_then(|name| name.to_str())
         .ok_or_else(|| Error::Config("database filename is not valid UTF-8".into()))?;
-    let stamp = Utc::now().format("%Y%m%dT%H%M%S%.fZ");
+    let stamp = Timestamp::now().strftime("%Y%m%dT%H%M%S%.fZ");
     let backup_path = parent.join(format!("{filename}.backup-{stamp}"));
-    conn.backup(DatabaseName::Main, &backup_path, None)?;
+    conn.backup(
+        rusqlite::MAIN_DB,
+        &backup_path,
+        None::<fn(rusqlite::backup::Progress)>,
+    )?;
     let backup =
         Connection::open_with_flags(&backup_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     verify_integrity(&backup, "backup verification")?;
@@ -530,21 +534,9 @@ fn verify_foreign_keys(conn: &Connection) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use std::cell::RefCell;
+    use crate::sql_trace::{start_trace, stop_trace};
 
     use super::*;
-
-    thread_local! {
-        static TRACED_SQL: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
-    }
-
-    fn trace_sql(sql: &str) {
-        TRACED_SQL.with(|statements| statements.borrow_mut().push(sql.to_string()));
-    }
-
-    fn take_traced_sql() -> Vec<String> {
-        TRACED_SQL.with(|statements| std::mem::take(&mut *statements.borrow_mut()))
-    }
 
     #[test]
     fn migrations_are_idempotent() -> Result<()> {
@@ -561,12 +553,12 @@ mod tests {
     fn current_schema_open_skips_deep_checks() -> Result<()> {
         let mut connection = Connection::open_in_memory()?;
         run_migrations(&mut connection, None)?;
-        connection.trace(Some(trace_sql));
+        start_trace(&mut connection)?;
         let report = run_migrations(&mut connection, None)?;
-        connection.trace(None);
+        let statements = stop_trace(&mut connection)?;
 
         assert_eq!(report.from_version, LATEST_VERSION);
-        let traced = take_traced_sql().join("\n").to_ascii_lowercase();
+        let traced = statements.join("\n").to_ascii_lowercase();
         assert!(!traced.contains("integrity_check"));
         assert!(!traced.contains("foreign_key_check"));
         Ok(())
@@ -576,11 +568,11 @@ mod tests {
     fn pending_migration_runs_deep_checks() -> Result<()> {
         let mut connection = Connection::open_in_memory()?;
         connection.execute_batch(include_str!("migrations/001_initial.sql"))?;
-        connection.trace(Some(trace_sql));
+        start_trace(&mut connection)?;
         run_migrations(&mut connection, None)?;
-        connection.trace(None);
+        let statements = stop_trace(&mut connection)?;
 
-        let traced = take_traced_sql().join("\n").to_ascii_lowercase();
+        let traced = statements.join("\n").to_ascii_lowercase();
         assert!(traced.contains("integrity_check"));
         assert!(traced.contains("foreign_key_check"));
         Ok(())
