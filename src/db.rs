@@ -6368,6 +6368,49 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn anchored_verification_distinguishes_replacement_from_content_change() -> Result<()> {
+        let temporary = tempfile::tempdir()?;
+        let root = AnchoredRoot::open(temporary.path())?;
+        let path = temporary.path().join("track");
+        let original = temporary.path().join("original");
+        std::fs::write(&path, b"audio")?;
+        let mut file = JournalFile {
+            source: original.clone(),
+            staged: temporary.path().join("staged"),
+            destination: path.clone(),
+            content_hash: Some(hash_path(&path)?),
+            sha256: Some(digest_file(&path)?.sha256().to_owned()),
+            source_identity: None,
+            owned_identity: Some(file_identity(&path.metadata()?)),
+            role: "track".into(),
+            state: "finalized".into(),
+        };
+        verify_owned_anchored(&root, &path, &file)?;
+        std::fs::rename(&path, &original)?;
+        std::fs::copy(&original, &path)?;
+        // A digest match cannot authorize a different directory entry.
+        assert!(matches!(
+            verify_owned_anchored(&root, &path, &file),
+            Err(Error::Recovery(detail)) if detail.contains("replaced journal path")
+        ));
+        file.owned_identity = Some(file_identity(&path.metadata()?));
+        file.role = "symlink".into();
+        assert!(matches!(
+            verify_owned_anchored(&root, &path, &file),
+            Err(Error::Recovery(detail)) if detail.contains("replaced journal path")
+        ));
+        file.role = "track".into();
+        file.content_hash = Some("different".into());
+        assert!(matches!(
+            verify_owned_anchored(&root, &path, &file),
+            Err(Error::Recovery(detail)) if detail.contains("changed journal path")
+        ));
+        assert_eq!(std::fs::read(&original)?, std::fs::read(&path)?);
+        Ok(())
+    }
+
     #[test]
     fn committed_removal_requires_the_recorded_ownership_and_contents() -> Result<()> {
         let temporary = tempfile::tempdir()?;
