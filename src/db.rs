@@ -688,14 +688,11 @@ impl Library {
                     .and_then(|media| serde_json::to_string(&media).map_err(Into::into))
                 {
                     Ok(actual) if actual != expected => {
-                        issues.push(AuditIssue::MediaPropertiesMismatch {
-                            asset_id: asset_id.clone(),
-                            path: path.clone(),
-                        });
+                        issues.push(AuditIssue::MediaPropertiesMismatch { asset_id, path });
                     }
                     Err(error) => issues.push(AuditIssue::AssetUnreadable {
-                        asset_id: asset_id.clone(),
-                        path: path.clone(),
+                        asset_id,
+                        path,
                         detail: error.to_string(),
                     }),
                     Ok(_) => {}
