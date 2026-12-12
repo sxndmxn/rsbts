@@ -37,6 +37,11 @@ jobs:
         run: cargo install --locked cargo-deny --version 0.20.2
       - name: Check advisories, licenses, sources, and bans
         run: cargo deny --locked check
+      - name: Check benchmark and fuzz dependencies
+        run: |
+          cargo deny --locked --manifest-path benchmarks/Cargo.toml --config deny.toml check
+          cat deny.toml fuzz/deny-exceptions.toml > "$RUNNER_TEMP/fuzz-deny.toml"
+          cargo deny --locked --manifest-path fuzz/Cargo.toml --config "$RUNNER_TEMP/fuzz-deny.toml" check
       - name: Install pinned public-API checker
         if: github.event_name == 'pull_request'
         run: cargo install --locked cargo-semver-checks --version 0.51.0
