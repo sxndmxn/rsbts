@@ -49,7 +49,7 @@ artifact gates are in `.github/workflows/release.yml`.
 | CAT-006 | Evidence | `src/catalog.rs` and migration 006 | entity, claim, snapshot, resolution, lock, and refresh tests |
 | CAT-007 | Evidence | `src/catalog.rs` and migration 006 | entity, claim, snapshot, resolution, lock, and refresh tests |
 | CAT-008 | Evidence | `src/catalog.rs` and migration 006 | entity, claim, snapshot, resolution, lock, and refresh tests |
-| CAT-009 | Evidence | `src/catalog.rs` and migration 006 | entity, claim, snapshot, resolution, lock, and refresh tests |
+| CAT-009 | Partial | `src/catalog.rs` and `src/provider_policy.rs` | Snapshot provenance and Discogs dump tests cover stored responses. Online import does not archive every response. |
 | CAT-010 | Evidence | `src/catalog.rs` and migration 006 | entity, claim, snapshot, resolution, lock, and refresh tests |
 | CAT-011 | Evidence | `src/catalog.rs` and migration 006 | entity, claim, snapshot, resolution, lock, and refresh tests |
 | CAT-012 | Evidence | `src/catalog.rs` and migration 006 | entity, claim, snapshot, resolution, lock, and refresh tests |
@@ -65,13 +65,13 @@ artifact gates are in `.github/workflows/release.yml`.
 | MAT-007 | Evidence | `src/import.rs`, `src/provider.rs`, `src/provider_policy.rs` | matching gates, direct-ID, structural-track, lock, and abstention tests |
 | MAT-008 | Evidence | `src/import.rs`, `src/provider.rs`, `src/provider_policy.rs` | matching gates, direct-ID, structural-track, lock, and abstention tests |
 | MAT-009 | Evidence | `src/import.rs`, `src/provider.rs`, `src/provider_policy.rs` | matching gates, direct-ID, structural-track, lock, and abstention tests |
-| MAT-010 | Evidence | `src/import.rs`, `src/provider.rs`, `src/provider_policy.rs` | matching gates, direct-ID, structural-track, lock, and abstention tests |
-| MAT-011 | Evidence | `src/import.rs`, `src/provider.rs`, `src/provider_policy.rs` | matching gates, direct-ID, structural-track, lock, and abstention tests |
+| MAT-010 | Evidence | `src/cli.rs` and `src/import.rs` | The match review test checks field differences, incomplete results, and rejection reasons for the second candidate. |
+| MAT-011 | Partial | `src/catalog.rs` | The manual lock test checks evidence, revocation, and replacement. Interactive import does not create these locks. |
 | MAT-012 | Partial | `src/matching_eval.rs` | Synthetic cases test the gate. Fuzzy acceptance stays disabled until independent evaluation passes. |
 | MAT-013 | Evidence | `src/matching_eval.rs` | 30,000 hard-negative attestation and calibrated-report tests |
 | PRO-001 | Evidence | `src/provider.rs`, `src/providers.rs`, `src/musicbrainz.rs`, `src/operations.rs`, `src/catalog.rs` | mock provider completeness/direct-ID/queue/snapshot tests |
 | PRO-002 | Evidence | `src/provider.rs`, `src/providers.rs`, `src/musicbrainz.rs`, `src/operations.rs`, `src/catalog.rs` | mock provider completeness/direct-ID/queue/snapshot tests |
-| PRO-003 | Evidence | `src/provider.rs`, `src/providers.rs`, `src/musicbrainz.rs`, `src/operations.rs`, `src/catalog.rs` | mock provider completeness/direct-ID/queue/snapshot tests |
+| PRO-003 | Partial | `src/operations.rs`, `src/musicbrainz.rs`, `src/catalog.rs` | The queue tests cover retries and completed jobs. Each online adapter controls its own requests. |
 | PRO-004 | Evidence | `src/provider.rs`, `src/providers.rs`, `src/musicbrainz.rs`, `src/operations.rs`, `src/catalog.rs` | mock provider completeness/direct-ID/queue/snapshot tests |
 | PRO-005 | Evidence | `src/provider.rs`, `src/providers.rs`, `src/musicbrainz.rs`, `src/operations.rs`, `src/catalog.rs` | mock provider completeness/direct-ID/queue/snapshot tests |
 | PRO-006 | Evidence | `src/discogs.rs`, lossless/import-license types in `src/provider_policy.rs` | Discogs response, shape, genre/style, and license-policy tests |
@@ -85,7 +85,7 @@ artifact gates are in `.github/workflows/release.yml`.
 | TAG-002 | Evidence | `src/media.rs` and capability matrix v2 | content-probe, opaque fallback, and 13-tuple matrix tests |
 | TAG-003 | Evidence | `src/media.rs` and capability matrix v2 | content-probe, opaque fallback, and 13-tuple matrix tests |
 | TAG-004 | Evidence | `src/media.rs` and capability matrix v2 | content-probe, opaque fallback, and 13-tuple matrix tests |
-| TAG-005 | Evidence | `src/media.rs` and capability matrix v2 | content-probe, opaque fallback, and 13-tuple matrix tests |
+| TAG-005 | Partial | `src/media.rs`, `src/ancillary.rs`, `src/import.rs` | Ancillary import retains unknown files. The audio scanner reports unreadable formats. |
 | TAG-006 | Evidence | `src/tags.rs` and `docs/tag-capabilities.md` | four-profile golden multivalue/artwork/unknown-data tests |
 | TAG-007 | Evidence | `src/tags.rs` and `docs/tag-capabilities.md` | four-profile golden multivalue/artwork/unknown-data tests |
 | TAG-008 | Evidence | `src/tags.rs` and `docs/tag-capabilities.md` | four-profile golden multivalue/artwork/unknown-data tests |
@@ -120,13 +120,13 @@ artifact gates are in `.github/workflows/release.yml`.
 | OPS-005 | Evidence | `benchmarks/` release benchmark | million-track threshold-enforcing benchmark |
 | OPS-006 | Evidence | durable plan cursors/events/jobs in `src/fixity.rs` and `src/operations.rs` | resume/cancel and provider retry tests |
 | OPS-007 | Evidence | durable plan cursors/events/jobs in `src/fixity.rs` and `src/operations.rs` | resume/cancel and provider retry tests |
-| OPS-008 | Evidence | measured indexes, WAL, aggregate schema in migrations 006/010 | migration and million-track workload tests |
-| OPS-009 | Evidence | measured indexes, WAL, aggregate schema in migrations 006/010 | migration and million-track workload tests |
+| OPS-008 | Partial | SQLite settings in `src/db.rs`, indexes in migrations 005 and 006 | The workloads measure the current settings. The repository has no comparison of journal modes. |
+| OPS-009 | Evidence | `src/migrations/004_asset_ownership.sql` (schema version 5) | The migration drops `idx_items_path`. The unique path constraint remains. |
 | OPS-010 | Evidence | `docs/performance.md` and `benchmarks/` | published 30-sample p95 methodology and reference result |
 | CLI-001 | Evidence | command orchestration and explicit `--existing-tags` selection in `src/cli.rs`/`src/main.rs` | plan/approve/run workflows and unattended selection-policy tests |
 | CLI-002 | Evidence | mutating-query preflight in `src/cli.rs` | empty/malformed query no-database tests |
 | CLI-003 | Evidence | global `--output text|json|jsonl` and bounded emitters | parseable machine-output integration tests |
-| CLI-004 | Evidence | durable fixity/provider plan commands and actionable states | paged fixity plan/approve/run/results CLI test |
+| CLI-004 | Partial | `src/operations.rs`, `src/fixity.rs` | Fixity supports cancellation and resume. Support differs by command. |
 | API-001 | Partial | validated ID, confidence, date, rating, plan/root/schedule/fingerprint newtypes | Constructor tests cover selected types. Public provider data still requires validation at use. |
 | API-002 | Partial | private invariant-bearing fields plus checked accessors | Tests cover checked constructors. Some public structures still permit direct changes. |
 | API-003 | Evidence | `#[non_exhaustive]` public extensible enums/errors | strict Clippy/docs build and public-API audit |

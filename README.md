@@ -140,8 +140,11 @@ Provider selection keeps changed artist credits and years consistent with later 
 Unchanged credits retain their separate values. Missing provider years preserve known dates.
 Selected identifiers replace older identifiers from the same provider and identity type.
 Other provider evidence remains stored.
+Text review shows the provider ID, field differences, and failed checks for each candidate.
 
-Provider responses are cached as licensed raw snapshots. Canonical values are
+The catalog API stores licensed raw snapshots. The Discogs dump importer uses this API.
+Online import does not automatically archive each provider response.
+Canonical values are
 materialized from immutable claims by an explicit resolution policy; manual
 claims may be locked. Provider refresh produces a reviewable field diff and
 does not rewrite tags or paths.

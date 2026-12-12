@@ -117,7 +117,7 @@ jobs:
           cargo mutants
           --file src/lease.rs
           --file src/db.rs
-          --re 'CollectionLease|lease_path|cleanup_move_source|restore_quarantined|remove_if_owned|rollback_regular_import|verify_owned'
+          --re 'CollectionLease|lease_path|cleanup_move_source|restore_quarantined|remove_if_owned|rollback_regular_import|rollback_entry|verify_published_destination|finish_regular_publication|verify_owned'
           --shard ${{ matrix.shard }}
           --jobs 1
           --minimum-test-timeout 45

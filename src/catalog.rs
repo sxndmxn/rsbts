@@ -1425,6 +1425,50 @@ mod tests {
     }
 
     #[test]
+    fn manual_match_locks_require_revocation_before_replacement() -> Result<()> {
+        let library = Library::open_in_memory()?;
+        let root = EntityId::new();
+        let asset = EntityId::new();
+        let first = EntityId::new();
+        let replacement = EntityId::new();
+        library.conn.execute(
+            "INSERT INTO library_roots VALUES (?1, '/music', 'online', '{}', '2026-01-01', '2026-01-01')",
+            [root.as_str()],
+        )?;
+        library.conn.execute(
+            "INSERT INTO assets (id, root_id, relative_path, absolute_path, role, managed,
+                verification_state, first_seen_at)
+             VALUES (?1, ?2, 'track.flac', '/music/track.flac', 'track', 1, 'unverified', '2026-01-01')",
+            params![asset.as_str(), root.as_str()],
+        )?;
+        let evidence = serde_json::json!({"source": "booklet"});
+        let save = |entity| {
+            library.save_manual_match_lock(&asset, IdentityLevel::Release, entity, &evidence)
+        };
+        save(&first)?;
+        assert!(save(&replacement).is_err());
+        let active = || {
+            library.conn.query_row(
+                "SELECT entity_id, evidence_json FROM manual_match_locks
+             WHERE file_asset_id = ?1 AND revoked_at IS NULL",
+                [asset.as_str()],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            )
+        };
+        assert_eq!(active()?, (first.as_str().to_owned(), evidence.to_string()));
+        library.revoke_manual_match_lock(&asset, IdentityLevel::Release)?;
+        assert!(library
+            .revoke_manual_match_lock(&asset, IdentityLevel::Release)
+            .is_err());
+        save(&replacement)?;
+        assert_eq!(
+            active()?,
+            (replacement.as_str().to_owned(), evidence.to_string())
+        );
+        Ok(())
+    }
+
+    #[test]
     fn provider_snapshots_are_content_addressed_and_license_scoped() -> Result<()> {
         let library = Library::open_in_memory()?;
         let first = library.store_provider_snapshot(
