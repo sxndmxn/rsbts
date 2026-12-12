@@ -1,6 +1,6 @@
 //! Bounded artwork validation and reproducible, non-destructive derivatives.
 
-use std::io::Cursor;
+use std::io::{Cursor, Read as _};
 use std::path::{Path, PathBuf};
 
 use image::codecs::png::{CompressionType, FilterType, PngEncoder};
@@ -172,6 +172,20 @@ impl ArtworkDerivative {
     }
 }
 
+pub(crate) fn read_artwork(root: &crate::fsops::AnchoredRoot, path: &Path) -> Result<Vec<u8>> {
+    let file = root.open_file(path)?;
+    if file.metadata()?.len() > MAX_INPUT_BYTES as u64 {
+        return Err(Error::Artwork("The artwork exceeds 32 MiB.".into()));
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_INPUT_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_INPUT_BYTES {
+        return Err(Error::Artwork("The artwork exceeds 32 MiB.".into()));
+    }
+    Ok(bytes)
+}
+
 /// Fully decode trusted formats under byte, pixel, dimension, and allocation limits.
 pub fn validate_artwork(bytes: &[u8]) -> Result<ValidatedArtwork> {
     if bytes.is_empty() || bytes.len() > MAX_INPUT_BYTES {
@@ -301,6 +315,17 @@ mod tests {
         let mut output = Cursor::new(Vec::new());
         image.write_to(&mut output, ImageFormat::Png)?;
         Ok(output.into_inner())
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn artwork_reads_reject_oversized_files() -> Result<()> {
+        let temporary = tempfile::tempdir()?;
+        let path = temporary.path().join("cover.png");
+        std::fs::File::create(&path)?.set_len(MAX_INPUT_BYTES as u64 + 1)?;
+        let root = crate::fsops::AnchoredRoot::open(temporary.path())?;
+        assert!(matches!(read_artwork(&root, &path), Err(Error::Artwork(_))));
+        Ok(())
     }
 
     #[test]

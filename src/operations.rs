@@ -661,15 +661,24 @@ impl Library {
             "UPDATE provider_jobs
              SET state = 'complete', response_snapshot_id = ?2,
                  completed_at = ?3, updated_at = ?3, last_error = NULL
-             WHERE id = ?1 AND state = 'running' AND attempt_count = ?4",
+             WHERE id = ?1 AND state = 'running' AND attempt_count = ?4
+               AND provider = ?5 AND operation = ?6 AND request_json = ?7
+               AND EXISTS (SELECT 1 FROM provider_snapshots
+                           WHERE id = ?2 AND provider = ?5 AND complete = 1)",
             params![
                 job.id.as_str(),
                 snapshot_id,
                 crate::format_timestamp(Timestamp::now()),
-                job.attempt_count
+                job.attempt_count,
+                job.provider,
+                job.operation,
+                serde_json::to_string(&job.request)?
             ],
         )?;
-        require_one(changed, "provider job attempt is not running")?;
+        require_one(
+            changed,
+            "The job or its evidence does not match the current attempt.",
+        )?;
         failpoints::hit("db.complete-provider-job")
     }
 
@@ -685,17 +694,24 @@ impl Library {
         let changed = self.conn.execute(
             "UPDATE provider_jobs
              SET state = ?2, available_at = ?3, last_error = ?4, updated_at = ?5
-             WHERE id = ?1 AND state = 'running' AND attempt_count = ?6",
+             WHERE id = ?1 AND state = 'running' AND attempt_count = ?6
+               AND provider = ?7 AND operation = ?8 AND request_json = ?9",
             params![
                 job.id.as_str(),
                 state,
                 crate::format_timestamp(available),
                 detail,
                 crate::format_timestamp(Timestamp::now()),
-                job.attempt_count
+                job.attempt_count,
+                job.provider,
+                job.operation,
+                serde_json::to_string(&job.request)?
             ],
         )?;
-        require_one(changed, "provider job attempt is not running")?;
+        require_one(
+            changed,
+            "The job or its evidence does not match the current attempt.",
+        )?;
         failpoints::hit("db.fail-provider-job")
     }
 

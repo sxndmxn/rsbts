@@ -1,7 +1,7 @@
 //! Content-derived media identification and decoded audio-essence fixity.
 
 use std::fs::File;
-use std::io::{BufReader, Read as _, Seek, SeekFrom};
+use std::io::{BufRead as _, BufReader, Read as _, Seek, SeekFrom};
 use std::path::Path;
 
 use blake3::Hasher;
@@ -323,22 +323,23 @@ fn ogg_audio_packet_hash(mut source: File) -> Result<String> {
     let mut hasher = Hasher::new();
     hasher.update(b"rsbts-ogg-audio-packets-v1\0");
     let mut packet_index = 0_u64;
-    let mut pages = 0_u64;
-    loop {
+    let mut unfinished_packet = false;
+    while !reader.fill_buf()?.is_empty() {
         let mut header = [0_u8; 27];
-        match reader.read_exact(&mut header) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof && pages > 0 => break,
-            Err(error) => return Err(error.into()),
-        }
+        reader.read_exact(&mut header)?;
         if &header[..4] != b"OggS" || header[4] != 0 {
             return Err(Error::Media("invalid Ogg page header".into()));
         }
-        pages = pages.saturating_add(1);
+        if (header[5] & 1 != 0) != unfinished_packet {
+            return Err(Error::Media(
+                "The Ogg packet continuation flag is inconsistent.".into(),
+            ));
+        }
         let segment_count = usize::from(header[26]);
         let mut lacing = vec![0_u8; segment_count];
         reader.read_exact(&mut lacing)?;
         for length in lacing {
+            unfinished_packet = length == 255;
             let mut remaining = usize::from(length);
             if packet_index != 1 {
                 hasher.update(&[length]);
@@ -359,6 +360,9 @@ fn ogg_audio_packet_hash(mut source: File) -> Result<String> {
                 packet_index = packet_index.saturating_add(1);
             }
         }
+    }
+    if unfinished_packet {
+        return Err(Error::Media("The last Ogg packet is incomplete.".into()));
     }
     if packet_index < 3 {
         return Err(Error::Media("Ogg stream has no audio packets".into()));
@@ -616,6 +620,17 @@ mod tests {
             decoded_audio_essence_hash(&first)?,
             decoded_audio_essence_hash(&changed)?
         );
+        Ok(())
+    }
+
+    #[test]
+    fn ogg_hash_rejects_an_incomplete_page_header() -> Result<()> {
+        let mut input = include_bytes!("../tests/fixtures/formats/opus.opus").to_vec();
+        let temporary = tempfile::tempdir()?;
+        let path = temporary.path().join("audio.opus");
+        input.extend_from_slice(b"OggS");
+        std::fs::write(&path, input)?;
+        assert!(ogg_audio_packet_hash(File::open(path)?).is_err());
         Ok(())
     }
 

@@ -1258,3 +1258,46 @@ fn native_tag_aliases_and_unknown_values_survive_cli_update_and_write(
     }
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn import_reports_invalid_utf8_paths_without_writing() -> Result<(), Box<dyn std::error::Error>> {
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let temporary = tempfile::tempdir()?;
+    let config = temporary.path().join("config.toml");
+    std::fs::write(
+        &config,
+        "[library]\ndirectory = 'organized'\ndatabase = 'library.db'\n",
+    )?;
+    let input = temporary.path().join("input");
+    std::fs::create_dir(&input)?;
+    std::fs::write(input.join(std::ffi::OsStr::from_bytes(b"bad\xff.flac")), [])?;
+    let directory = input.to_str().ok_or("The directory name must use UTF-8.")?;
+    for format in ["json", "text", "jsonl"] {
+        let output = run(
+            &config,
+            &[
+                "--output",
+                format,
+                "import",
+                "--existing-tags",
+                "--dry-run",
+                directory,
+            ],
+        )?;
+        assert_eq!(output.status.code(), Some(2));
+        if format == "text" {
+            assert!(std::str::from_utf8(&output.stderr)?.contains("UTF-8"));
+        } else {
+            let report: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+            assert_eq!(
+                report["plan"]["scan_issues"][0]["path"],
+                input.join("bad�.flac").to_string_lossy().as_ref()
+            );
+        }
+        assert!(!temporary.path().join("library.db").exists());
+        assert!(!temporary.path().join("organized").exists());
+    }
+    Ok(())
+}

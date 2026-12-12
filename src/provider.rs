@@ -234,6 +234,13 @@ impl ArtworkCandidate {
 }
 
 impl SearchPage {
+    pub(crate) const fn is_complete(&self) -> bool {
+        self.complete
+            && self.errors.is_empty()
+            && self.requested == self.resolved
+            && self.resolved == self.candidates.len()
+    }
+
     #[must_use]
     pub const fn complete(candidates: Vec<ReleaseCandidate>) -> Self {
         let resolved = candidates.len();

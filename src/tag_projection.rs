@@ -372,10 +372,13 @@ impl<'a> TagProjectionExecutor<'a> {
                 return Err(error);
             }
         };
-        if let Err(error) = self
-            .library
-            .bind_operation_asset(&operation_id, 1, &plan.asset_id)
-        {
+        if let Err(error) = self.library.bind_operation_asset(
+            &operation_id,
+            1,
+            &plan.asset_id,
+            &plan.source_blake3,
+            &plan.source_sha256,
+        ) {
             return Err(self.rollback_failed(plan.id(), &operation_id, error));
         }
         match self.execute_journaled(&root, plan, &operation_id, &rewrite, &original) {

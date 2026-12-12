@@ -1304,6 +1304,16 @@ impl Library {
         Ok(modified_ids.len())
     }
 
+    pub(crate) fn is_managed_source(&self, path: &Path) -> Result<bool> {
+        let path = path_to_storage(path)?;
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM items WHERE path = ?1)
+                 OR EXISTS(SELECT 1 FROM assets WHERE absolute_path = ?1 AND managed = 1)",
+            [path],
+            |row| row.get(0),
+        )?)
+    }
+
     pub(crate) fn item_exists(&self, path: &Path) -> Result<bool> {
         let path = path_to_storage(path)?;
         self.conn
@@ -1350,7 +1360,7 @@ impl Library {
                 _ => None,
             };
             for (item, asset) in items.iter().zip(&prepared_assets[..items.len()]) {
-                let item_id = insert_item(&transaction, item, album_id)?;
+                let item_id = insert_item(&transaction, item, album_id, item.mtime)?;
                 let (release_track_id, recording_id) = if let Some(release_id) = &release_id {
                     let (release_track_id, recording_id) =
                         ensure_normalized_item(&transaction, item_id, release_id, item)?;
@@ -1595,6 +1605,7 @@ impl Library {
     }
 
     pub(crate) fn require_retained_root_mutation(&self, entry: &RetainedJournalFile) -> Result<()> {
+        self.require_path_root_mutation(&entry.file.staged)?;
         let (root_id, asset_id, kind, plan_id, decision) = self.conn.query_row(
             "SELECT of.root_id, of.asset_id, oj.kind, oj.plan_id, oj.decision_json
              FROM operation_files of JOIN operation_journal oj ON oj.id = of.operation_id
@@ -1836,6 +1847,8 @@ impl Library {
         operation_id: &str,
         ordinal: usize,
         asset_id: &str,
+        asset_blake3: &str,
+        asset_sha256: &str,
     ) -> Result<()> {
         let changed = self.conn.execute(
             "UPDATE operation_files
@@ -1845,10 +1858,12 @@ impl Library {
                    SELECT 1 FROM assets a
                    WHERE a.id = ?3 AND a.absolute_path = operation_files.source_path
                      AND a.entry_identity = operation_files.source_identity
-                     AND a.blake3 = operation_files.content_hash
-                     AND (operation_files.sha256 IS NULL OR a.sha256 = operation_files.sha256)
+                     AND a.blake3 = ?4 AND a.sha256 = ?5
+                     AND ((operation_files.role = 'symlink' AND operation_files.sha256 IS NULL)
+                         OR (a.blake3 = operation_files.content_hash
+                             AND a.sha256 = operation_files.sha256))
                )",
-            params![operation_id, ordinal, asset_id],
+            params![operation_id, ordinal, asset_id, asset_blake3, asset_sha256],
         )?;
         require_journal_row(changed, "operation file asset binding")?;
         failpoints::hit("db.operation-file-asset")
@@ -1923,6 +1938,11 @@ impl Library {
         let prepared_original = original_artwork
             .map(|metadata| prepare_asset(metadata.path(), "artwork-original"))
             .transpose()?;
+        require_published_assets(
+            &self.conn,
+            operation_id,
+            prepared_assets.iter().chain(&prepared_original),
+        )?;
         let transaction = self.conn.transaction()?;
         let root_id = find_or_insert_root(&transaction, library_root)?;
         let album_id = album
@@ -1935,7 +1955,8 @@ impl Library {
             _ => None,
         };
         for (item, asset) in items.iter().zip(&prepared_assets[..items.len()]) {
-            let item_id = insert_item(&transaction, item, album_id)?;
+            let mtime = asset.mtime.unwrap_or(item.mtime);
+            let item_id = insert_item(&transaction, item, album_id, mtime)?;
             let (release_track_id, recording_id) = if let Some(release_id) = &release_id {
                 let (release_track_id, recording_id) =
                     ensure_normalized_item(&transaction, item_id, release_id, item)?;
@@ -2084,6 +2105,7 @@ impl Library {
         let source = path_to_storage(source)?.to_owned();
         let destination_storage = path_to_storage(destination)?.to_owned();
         let prepared = prepare_asset(destination, "audio")?;
+        require_published_assets(&self.conn, operation_id, std::iter::once(&prepared))?;
         let transaction = self.conn.transaction()?;
         let root_id = find_or_insert_root(&transaction, Some(library_root))?;
         let relative =
@@ -2123,8 +2145,14 @@ impl Library {
             ));
         }
         if transaction.execute(
-            "UPDATE items SET path = ?1 WHERE id = ?2 AND path = ?3",
-            params![destination_storage, item_id, source],
+            "UPDATE items SET path = ?1, mtime = ?4, file_size = ?5 WHERE id = ?2 AND path = ?3",
+            params![
+                destination_storage,
+                item_id,
+                source,
+                prepared.mtime.map(crate::format_timestamp),
+                prepared.byte_size
+            ],
         )? != 1
         {
             return Err(Error::Import(
@@ -2833,7 +2861,12 @@ fn find_or_insert_album(transaction: &Transaction<'_>, album: &Album) -> Result<
     Ok(id)
 }
 
-fn insert_item(transaction: &Transaction<'_>, item: &Item, album_id: Option<i64>) -> Result<i64> {
+fn insert_item(
+    transaction: &Transaction<'_>,
+    item: &Item,
+    album_id: Option<i64>,
+    mtime: Timestamp,
+) -> Result<i64> {
     let path = path_to_storage(&item.path)?;
     let provider = item
         .release_external_id
@@ -2864,7 +2897,7 @@ fn insert_item(transaction: &Transaction<'_>, item: &Item, album_id: Option<i64>
             musicbrainz_id(item.track_external_id.as_ref()),
             musicbrainz_id(item.release_external_id.as_ref()),
             crate::format_timestamp(item.added),
-            crate::format_timestamp(item.mtime),
+            crate::format_timestamp(mtime),
             item.file_size,
             provider,
             item.track_external_id.as_ref().map(|id| id.value.as_str()),
@@ -3555,6 +3588,47 @@ fn provider_license(provider: &str) -> &'static str {
     }
 }
 
+/// Compare each published file with its staging evidence before the catalog can claim it.
+fn require_published_assets<'a>(
+    connection: &Connection,
+    operation_id: &str,
+    assets: impl Iterator<Item = &'a PreparedAsset>,
+) -> Result<()> {
+    let mut statement = connection.prepare(
+        "SELECT destination_path, owned_identity, content_hash, sha256, state
+         FROM operation_files WHERE operation_id = ?1",
+    )?;
+    let mut rows = statement.query([operation_id])?;
+    let assets = assets
+        .map(|asset| (asset.path.as_path(), asset))
+        .collect::<HashMap<_, _>>();
+    while let Some(row) = rows.next()? {
+        let path = PathBuf::from(row.get::<_, String>(0)?);
+        let Some(asset) = assets.get(path.as_path()) else {
+            return Err(Error::Import(
+                "The journal destination has no matching asset.".into(),
+            ));
+        };
+        let parent = path
+            .parent()
+            .ok_or_else(|| Error::Import("The destination has no parent.".into()))?;
+        let metadata = AnchoredRoot::open(parent)?.entry_metadata(&path)?;
+        if row.get::<_, String>(4)? != "finalized"
+            || asset.verification_state != "verified"
+            || asset.entry_identity.as_deref() != Some(&file_identity(&metadata))
+            || row.get::<_, Option<String>>(1)? != asset.entry_identity
+            || row.get::<_, Option<String>>(2)? != asset.blake3
+            || row.get::<_, Option<String>>(3)? != asset.sha256
+        {
+            return Err(Error::Import(format!(
+                "The destination changed at {}.",
+                path.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn prepare_import_assets(album: Option<&Album>, items: &[Item]) -> Result<Vec<PreparedAsset>> {
     let mut assets = Vec::with_capacity(
         items.len() + usize::from(album.is_some_and(|album| album.artpath.is_some())),
@@ -3589,11 +3663,18 @@ fn prepare_asset(path: &Path, role: &'static str) -> Result<PreparedAsset> {
         Err(error) => return Err(error.into()),
     };
     let before_content = std::fs::metadata(path)?;
+    if !before_content.is_file() {
+        return Err(Error::Import(format!(
+            "The asset at {} is not a regular file.",
+            path.display()
+        )));
+    }
     let identity = file_identity(&before);
     let digests = digest_file(path)?;
     let after = std::fs::symlink_metadata(path)?;
     let after_content = std::fs::metadata(path)?;
     if file_identity(&after) != identity
+        || file_identity(&before_content) != file_identity(&after_content)
         || before_content.len() != digests.byte_size()
         || after_content.len() != digests.byte_size()
     {
@@ -3988,13 +4069,32 @@ fn escape_like(value: &str) -> String {
     reason = "typed recovery keeps every operation/state/file-role branch visible in one exhaustive protocol"
 )]
 fn recover_operation(operation: &PendingOperation) -> Result<()> {
-    if operation.state == "recovery-required" {
+    let committed = match operation.state.as_str() {
+        "db-committed" | "cleanup-pending" => true,
+        "prepared" | "staging" | "finalizing" | "quarantining" | "publishing" | "failed" => false,
+        _ => {
+            return Err(Error::Recovery(
+                "The journal does not identify the commit phase. Review the operation.".into(),
+            ))
+        }
+    };
+    if operation.files.iter().any(|file| {
+        !matches!(
+            file.state.as_str(),
+            "prepared"
+                | "acquired"
+                | "staged"
+                | "finalized"
+                | "quarantined"
+                | "published"
+                | "already-missing"
+                | "purged"
+        )
+    }) {
         return Err(Error::Recovery(
-            "legacy journal entry has an ambiguous commit phase; refusing automatic recovery"
-                .into(),
+            "The journal contains an unknown file state. Review the operation.".into(),
         ));
     }
-    let committed = operation.state == "db-committed" || operation.state == "cleanup-pending";
     for (ordinal, file) in operation.files.iter().enumerate() {
         match (operation.kind, committed) {
             (OperationKind::TagWrite, false) if file.role == "tag-rewrite" => {
@@ -4004,8 +4104,7 @@ fn recover_operation(operation: &PendingOperation) -> Result<()> {
                 restore_quarantined(file)?;
             }
             (OperationKind::TagWrite, true) if file.role == "tag-rewrite" => {
-                remove_if_owned(&file.staged, file)?;
-                verify_owned(&file.destination, file)?;
+                finish_regular_publication(file)?;
             }
             (OperationKind::TagWrite, true) if file.role == "tag-original" => {
                 if file.staged.exists() || file.staged.is_symlink() {
@@ -4020,8 +4119,7 @@ fn recover_operation(operation: &PendingOperation) -> Result<()> {
                 restore_quarantined(file)?;
             }
             (OperationKind::ArtworkWrite, true) if file.role == "artwork-rewrite" => {
-                remove_if_owned(&file.staged, file)?;
-                verify_owned(&file.destination, file)?;
+                finish_regular_publication(file)?;
             }
             (OperationKind::ArtworkWrite, true) if file.role == "artwork-original" => {
                 if file.staged.exists() || file.staged.is_symlink() {
@@ -4045,42 +4143,39 @@ fn recover_operation(operation: &PendingOperation) -> Result<()> {
                 OperationKind::ManifestWrite
                 | OperationKind::RestoreCopy
                 | OperationKind::AncillaryCopy,
-                true,
-            ) => {
-                remove_if_owned(&file.staged, file)?;
-                verify_owned(&file.destination, file)?;
-            }
-            (
-                OperationKind::ManifestWrite
-                | OperationKind::RestoreCopy
-                | OperationKind::AncillaryCopy,
                 false,
             ) => rollback_regular_import(file)?,
             (OperationKind::PathWrite, committed) => {
                 recover_path_projection(file, committed)?;
             }
             (OperationKind::ImportMove, true) if file.role == "track" => {
-                verify_owned(&file.destination, file)?;
+                verify_published_destination(file)?;
                 cleanup_move_source(&operation.id, ordinal, file)?;
                 remove_if_owned(&file.staged, file)?;
             }
-            (OperationKind::ImportCopy | OperationKind::ImportMove, true) => {
-                remove_if_owned(&file.staged, file)?;
+            (OperationKind::ImportLink, true) if file.role == "track" => {
+                let link = import_link_evidence(&file.destination, file)?;
+                finish_regular_publication(&link)?;
             }
-            (OperationKind::ImportLink, true) if file.role == "artwork" => {
-                remove_if_owned(&file.staged, file)?;
+            (
+                OperationKind::ImportCopy
+                | OperationKind::ImportMove
+                | OperationKind::ImportLink
+                | OperationKind::ManifestWrite
+                | OperationKind::RestoreCopy
+                | OperationKind::AncillaryCopy,
+                true,
+            ) => {
+                finish_regular_publication(file)?;
             }
-            (OperationKind::ImportLink, true) => {
-                remove_link_if_owned(&file.staged, file)?;
-            }
-            (OperationKind::ImportCopy | OperationKind::ImportMove, false) => {
-                rollback_regular_import(file)?;
-            }
-            (OperationKind::ImportLink, false) if file.role == "artwork" => {
-                rollback_regular_import(file)?;
-            }
-            (OperationKind::ImportLink, false) => {
+            (OperationKind::ImportLink, false) if file.role == "track" => {
                 rollback_link_import(file)?;
+            }
+            (
+                OperationKind::ImportCopy | OperationKind::ImportMove | OperationKind::ImportLink,
+                false,
+            ) => {
+                rollback_regular_import(file)?;
             }
             (OperationKind::ImportInPlace, _) => {
                 return Err(Error::Recovery(format!(
@@ -4105,28 +4200,37 @@ fn recover_operation(operation: &PendingOperation) -> Result<()> {
     Ok(())
 }
 
+fn finish_regular_publication(file: &JournalFile) -> Result<()> {
+    verify_published_destination(file)?;
+    let acquired = owned_cleanup_path(&file.staged, file)?;
+    cleanup_owned_path_with(
+        &file.staged,
+        &acquired,
+        file,
+        |_| Ok(()),
+        || verify_published_destination(file),
+    )
+}
+
+fn verify_published_destination(file: &JournalFile) -> Result<()> {
+    let parent = file
+        .destination
+        .parent()
+        .ok_or_else(|| Error::Recovery("The destination has no parent directory.".into()))?;
+    verify_owned_anchored(&AnchoredRoot::open(parent)?, &file.destination, file)
+}
+
 fn cleanup_move_source(operation_id: &str, ordinal: usize, file: &JournalFile) -> Result<()> {
     let quarantine = move_cleanup_path(&file.source, operation_id, ordinal)?;
-    if !quarantine.exists() && !quarantine.is_symlink() {
-        if !file.source.exists() && !file.source.is_symlink() {
-            return Ok(());
-        }
-        rename_sibling_anchored(&file.source, &quarantine)?;
-        if let Err(error) = verify_source_identity(&quarantine, file)
-            .and_then(|()| verify_content_hash(&quarantine, file))
-        {
-            if let Err(restore_error) = rename_sibling_anchored(&quarantine, &file.source) {
-                return Err(Error::Recovery(format!(
-                    "{error}; acquired move source was preserved at {}; safe restore failed: {restore_error}",
-                    quarantine.display()
-                )));
-            }
-            return Err(error);
-        }
-    }
-    verify_source_identity(&quarantine, file)?;
-    verify_content_hash(&quarantine, file)?;
-    remove_file_synced(&quarantine)
+    let mut source = file.clone();
+    source.owned_identity.clone_from(&file.source_identity);
+    cleanup_owned_path_with(
+        &file.source,
+        &quarantine,
+        &source,
+        |_| Ok(()),
+        || verify_published_destination(file),
+    )
 }
 
 fn move_cleanup_path(source: &Path, operation_id: &str, ordinal: usize) -> Result<PathBuf> {
@@ -4171,7 +4275,7 @@ fn remove_if_owned_with(
     before_verification: impl FnOnce(&Path) -> Result<()>,
 ) -> Result<()> {
     let acquired = owned_cleanup_path(path, file)?;
-    cleanup_owned_path_with(path, &acquired, file, before_verification)
+    cleanup_owned_path_with(path, &acquired, file, before_verification, || Ok(()))
 }
 
 fn owned_cleanup_path(path: &Path, file: &JournalFile) -> Result<PathBuf> {
@@ -4192,7 +4296,13 @@ fn cleanup_purge_file_with(
     before_verification: impl FnOnce(&Path) -> Result<()>,
 ) -> Result<()> {
     let acquired = purge_cleanup_path(operation_id, ordinal, &file.staged)?;
-    cleanup_owned_path_with(&file.staged, &acquired, file, before_verification)
+    cleanup_owned_path_with(
+        &file.staged,
+        &acquired,
+        file,
+        before_verification,
+        || Ok(()),
+    )
 }
 
 fn cleanup_owned_path_with(
@@ -4200,6 +4310,7 @@ fn cleanup_owned_path_with(
     acquired: &Path,
     file: &JournalFile,
     before_verification: impl FnOnce(&Path) -> Result<()>,
+    before_removal: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
     if !journal_entry_exists(path)? && !journal_entry_exists(acquired)? {
         return Ok(());
@@ -4229,7 +4340,8 @@ fn cleanup_owned_path_with(
         true
     };
     before_verification(acquired)?;
-    if let Err(error) = verify_owned_anchored(&root, acquired, file) {
+    let verified = verify_owned_anchored(&root, acquired, file).and_then(|()| before_removal());
+    if let Err(error) = verified {
         if newly_acquired {
             if let Err(restore) = root.rename_noreplace(acquired, path) {
                 return Err(Error::Recovery(format!(
@@ -4239,6 +4351,9 @@ fn cleanup_owned_path_with(
             }
         }
         return Err(error);
+    }
+    if file.owned_identity.as_deref() != Some(&file_identity(&root.entry_metadata(acquired)?)) {
+        return Err(Error::Recovery("The file changed before deletion.".into()));
     }
     root.remove_file(acquired)
 }
@@ -4281,6 +4396,7 @@ fn verify_owned_anchored(root: &AnchoredRoot, path: &Path, file: &JournalFile) -
     })?;
     let before = root.entry_metadata(path)?;
     if file_identity(&before) != expected_identity
+        || (!before.is_file() && !before.is_symlink())
         || before.file_type().is_symlink() != (file.role == "symlink")
     {
         return Err(Error::Recovery(format!(
@@ -4308,41 +4424,59 @@ fn verify_owned_anchored(root: &AnchoredRoot, path: &Path, file: &JournalFile) -
 }
 
 fn remove_link_if_owned(path: &Path, file: &JournalFile) -> Result<()> {
-    if !path.exists() && !path.is_symlink() {
+    let Some(entry) = rollback_entry(path, file)? else {
         return Ok(());
-    }
-    if !path.is_symlink() || std::fs::read_link(path)? != file.source {
+    };
+    let link = import_link_evidence(&entry, file)?;
+    remove_if_owned(path, &link)
+}
+
+fn import_link_evidence(entry: &Path, file: &JournalFile) -> Result<JournalFile> {
+    if !entry.is_symlink() || std::fs::read_link(entry)? != file.source {
         return Err(Error::Recovery(format!(
-            "refusing to remove changed journal link {}",
-            path.display()
+            "The import link changed at {}.",
+            entry.display()
         )));
     }
-    verify_owned(path, file)?;
-    remove_file_synced(path)?;
-    Ok(())
+    // Import digests describe the audio. Check the link itself before unlinking it.
+    let digests = digest_file(&file.source)?;
+    if file.content_hash.as_deref() != Some(digests.blake3())
+        || file
+            .sha256
+            .as_deref()
+            .is_some_and(|expected| expected != digests.sha256())
+    {
+        return Err(Error::Recovery(
+            "The source of the import link changed.".into(),
+        ));
+    }
+    let mut link = file.clone();
+    link.role = "symlink".into();
+    link.content_hash = Some(hash_os_string(&file.source));
+    link.sha256 = None;
+    Ok(link)
+}
+
+fn rollback_entry(path: &Path, file: &JournalFile) -> Result<Option<PathBuf>> {
+    let acquired = owned_cleanup_path(path, file)?;
+    if journal_entry_exists(&acquired)? {
+        Ok(Some(acquired))
+    } else {
+        Ok(journal_entry_exists(path)?.then(|| path.to_path_buf()))
+    }
 }
 
 fn rollback_regular_import(file: &JournalFile) -> Result<()> {
-    rollback_import_paths(file, remove_if_owned, |path| {
-        let acquired = owned_cleanup_path(path, file)?;
-        if journal_entry_exists(&acquired)? {
-            Ok(Some(acquired))
-        } else {
-            Ok(journal_entry_exists(path)?.then(|| path.to_path_buf()))
-        }
-    })
+    rollback_import_paths(file, remove_if_owned)
 }
 
 fn rollback_link_import(file: &JournalFile) -> Result<()> {
-    rollback_import_paths(file, remove_link_if_owned, |path| {
-        Ok(journal_entry_exists(path)?.then(|| path.to_path_buf()))
-    })
+    rollback_import_paths(file, remove_link_if_owned)
 }
 
 fn recover_path_projection(file: &JournalFile, committed: bool) -> Result<()> {
     if committed {
-        remove_if_owned(&file.staged, file)?;
-        return verify_owned(&file.destination, file);
+        return finish_regular_publication(file);
     }
     let source_exists = file.source.exists() || file.source.is_symlink();
     let staged_exists = file.staged.exists() || file.staged.is_symlink();
@@ -4390,7 +4524,6 @@ fn common_path_ancestor(left: &Path, right: &Path) -> Result<PathBuf> {
 fn rollback_import_paths(
     file: &JournalFile,
     remove_owned: fn(&Path, &JournalFile) -> Result<()>,
-    find_entry: impl Fn(&Path) -> Result<Option<PathBuf>>,
 ) -> Result<()> {
     if file.state == "prepared" {
         #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -4429,8 +4562,8 @@ fn rollback_import_paths(
     if file.state == "acquired" {
         return remove_if_entry_owned(&file.staged, file);
     }
-    let staged = find_entry(&file.staged)?;
-    let destination = find_entry(&file.destination)?;
+    let staged = rollback_entry(&file.staged, file)?;
+    let destination = rollback_entry(&file.destination, file)?;
     let collision = match (&staged, &destination) {
         (Some(staged), Some(destination)) => !same_entry(staged, destination)?,
         _ => false,
@@ -4491,14 +4624,7 @@ fn verify_owned(path: &Path, file: &JournalFile) -> Result<()> {
             path.display()
         ))
     })?;
-    // Link imports use the track role because the journal role describes the payload, not its
-    // transfer mechanism. Inspect the actual directory entry so ownership of an imported
-    // symlink is compared with the symlink inode recorded during staging, never its target.
-    let before = if path.is_symlink() {
-        std::fs::symlink_metadata(path)?
-    } else {
-        std::fs::metadata(path)?
-    };
+    let before = std::fs::symlink_metadata(path)?;
     if file_identity(&before) != expected_identity {
         return Err(Error::Recovery(format!(
             "refusing to touch replaced journal path {}",
@@ -4506,11 +4632,7 @@ fn verify_owned(path: &Path, file: &JournalFile) -> Result<()> {
         )));
     }
     verify_content_hash(path, file)?;
-    let after = if path.is_symlink() {
-        std::fs::symlink_metadata(path)?
-    } else {
-        std::fs::metadata(path)?
-    };
+    let after = std::fs::symlink_metadata(path)?;
     if file_identity(&after) == expected_identity {
         Ok(())
     } else {
@@ -5840,6 +5962,38 @@ mod tests {
 
     #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
+    fn link_rollback_accepts_both_recorded_content_digests() -> Result<()> {
+        let temporary = tempfile::tempdir()?;
+        let source = temporary.path().join("source");
+        let destination = temporary.path().join("link");
+        std::fs::write(&source, b"audio")?;
+        std::os::unix::fs::symlink(&source, &destination)?;
+        let mut library = Library::open_in_memory()?;
+        let operation = library.create_operation(
+            OperationKind::ImportLink,
+            &[JournalFile {
+                source: source.clone(),
+                staged: temporary.path().join("stage"),
+                destination: destination.clone(),
+                content_hash: Some(hash_path(&source)?),
+                sha256: Some(digest_file(&source)?.sha256().to_owned()),
+                source_identity: Some(file_identity(&source.metadata()?)),
+                owned_identity: Some(file_identity(&destination.symlink_metadata()?)),
+                role: "track".into(),
+                state: "prepared".into(),
+            }],
+        )?;
+        library.set_file_state(&operation, 0, "finalized")?;
+        for _ in 0..2 {
+            assert_eq!(library.recover_pending()?.unresolved, [] as [String; 0]);
+            assert!(!destination.is_symlink());
+            assert_eq!(std::fs::read(&source)?, b"audio");
+        }
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
     fn rollback_removes_a_finalized_import_link_owned_by_rsbts() -> Result<()> {
         let temporary = tempfile::tempdir()?;
         let source = temporary.path().join("source");
@@ -5912,6 +6066,76 @@ mod tests {
 
         assert_eq!(report.unresolved.len(), 1);
         assert_eq!(std::fs::read(destination)?, b"audio");
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn recovery_preserves_the_only_copy_for_unknown_journal_states() -> Result<()> {
+        for (state, file_state) in [("unknown", "finalized"), ("finalizing", "unknown")] {
+            let temporary = tempfile::tempdir()?;
+            let destination = temporary.path().join("destination");
+            std::fs::write(&destination, b"only copy")?;
+            let mut library = Library::open_in_memory()?;
+            let id = library.create_operation(
+                OperationKind::ImportMove,
+                &[JournalFile {
+                    source: temporary.path().join("source"),
+                    staged: temporary.path().join("stage"),
+                    destination: destination.clone(),
+                    content_hash: Some(hash_path(&destination)?),
+                    sha256: None,
+                    source_identity: None,
+                    owned_identity: Some(file_identity(&destination.metadata()?)),
+                    role: "track".into(),
+                    state: "prepared".into(),
+                }],
+            )?;
+            library.set_file_state(&id, 0, file_state)?;
+            library.set_operation_state(&id, state, None)?;
+            for _ in 0..2 {
+                let report = library.recover_pending()?;
+                assert_eq!(std::fs::read(&destination)?, b"only copy");
+                assert_eq!(report.unresolved.len(), 1);
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn move_recovery_rejects_a_redirected_destination_parent() -> Result<()> {
+        let temporary = tempfile::tempdir()?;
+        let source = temporary.path().join("source");
+        let parent = temporary.path().join("library");
+        let moved = temporary.path().join("detached");
+        std::fs::create_dir(&parent)?;
+        let destination = parent.join("destination");
+        std::fs::write(&source, b"audio")?;
+        std::fs::copy(&source, &destination)?;
+        let mut library = Library::open_in_memory()?;
+        let id = library.create_operation(
+            OperationKind::ImportMove,
+            &[JournalFile {
+                source: source.clone(),
+                staged: parent.join("staged"),
+                destination: destination.clone(),
+                content_hash: Some(hash_path(&destination)?),
+                sha256: Some(digest_file(&destination)?.sha256().to_owned()),
+                source_identity: Some(file_identity(&source.metadata()?)),
+                owned_identity: Some(file_identity(&destination.metadata()?)),
+                role: "track".into(),
+                state: "finalized".into(),
+            }],
+        )?;
+        library.set_operation_state(&id, "cleanup-pending", None)?;
+        std::fs::rename(&parent, &moved)?;
+        std::os::unix::fs::symlink(&moved, &parent)?;
+        for _ in 0..2 {
+            let report = library.recover_pending()?;
+            assert_eq!(std::fs::read(&source)?, b"audio");
+            assert_eq!(report.unresolved.len(), 1);
+        }
         Ok(())
     }
 
@@ -6141,6 +6365,125 @@ mod tests {
                 .iter()
                 .any(|pending| pending.id == operation));
         }
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn anchored_verification_distinguishes_replacement_from_content_change() -> Result<()> {
+        let temporary = tempfile::tempdir()?;
+        let root = AnchoredRoot::open(temporary.path())?;
+        let path = temporary.path().join("track");
+        let original = temporary.path().join("original");
+        std::fs::write(&path, b"audio")?;
+        let mut file = JournalFile {
+            source: original.clone(),
+            staged: temporary.path().join("staged"),
+            destination: path.clone(),
+            content_hash: Some(hash_path(&path)?),
+            sha256: Some(digest_file(&path)?.sha256().to_owned()),
+            source_identity: None,
+            owned_identity: Some(file_identity(&path.metadata()?)),
+            role: "track".into(),
+            state: "finalized".into(),
+        };
+        verify_owned_anchored(&root, &path, &file)?;
+        std::fs::rename(&path, &original)?;
+        std::fs::copy(&original, &path)?;
+        // A digest match cannot authorize a different directory entry.
+        assert!(matches!(
+            verify_owned_anchored(&root, &path, &file),
+            Err(Error::Recovery(detail)) if detail.contains("replaced journal path")
+        ));
+        file.owned_identity = Some(file_identity(&path.metadata()?));
+        file.role = "symlink".into();
+        assert!(matches!(
+            verify_owned_anchored(&root, &path, &file),
+            Err(Error::Recovery(detail)) if detail.contains("replaced journal path")
+        ));
+        file.role = "track".into();
+        file.content_hash = Some("different".into());
+        assert!(matches!(
+            verify_owned_anchored(&root, &path, &file),
+            Err(Error::Recovery(detail)) if detail.contains("changed journal path")
+        ));
+        assert_eq!(std::fs::read(&original)?, std::fs::read(&path)?);
+        Ok(())
+    }
+
+    #[test]
+    fn committed_removal_requires_the_recorded_ownership_and_contents() -> Result<()> {
+        let temporary = tempfile::tempdir()?;
+        let staged = temporary.path().join("staged");
+        std::fs::write(&staged, b"audio")?;
+        let identity = file_identity(&staged.metadata()?);
+        let digests = digest_file(&staged)?;
+        let file = JournalFile {
+            source: temporary.path().join("source"),
+            staged: staged.clone(),
+            destination: PathBuf::new(),
+            content_hash: Some(digests.blake3().to_owned()),
+            sha256: Some(digests.sha256().to_owned()),
+            source_identity: Some(identity.clone()),
+            owned_identity: Some(identity),
+            role: "track".into(),
+            state: "quarantined".into(),
+        };
+        for invalid in [
+            JournalFile {
+                owned_identity: Some("different".into()),
+                ..file.clone()
+            },
+            JournalFile {
+                content_hash: Some("different".into()),
+                ..file.clone()
+            },
+            JournalFile {
+                sha256: Some("different".into()),
+                ..file
+            },
+        ] {
+            let mut library = Library::open_in_memory()?;
+            let operation = library.create_operation(OperationKind::RemoveDelete, &[invalid])?;
+            library.set_file_state(&operation, 0, "quarantined")?;
+            library.set_operation_state(&operation, "db-committed", None)?;
+            for _ in 0..2 {
+                assert_eq!(library.recover_pending()?.unresolved.len(), 1);
+                assert_eq!(std::fs::read(&staged)?, b"audio");
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn committed_projection_preserves_the_stage_without_a_verified_destination() -> Result<()> {
+        let temporary = tempfile::tempdir()?;
+        let staged = temporary.path().join("staged");
+        let destination = temporary.path().join("destination");
+        std::fs::write(&staged, b"only copy")?;
+        let file = JournalFile {
+            source: temporary.path().join("source"),
+            staged: staged.clone(),
+            destination: destination.clone(),
+            content_hash: Some(hash_path(&staged)?),
+            sha256: Some(digest_file(&staged)?.sha256().to_owned()),
+            source_identity: Some(file_identity(&staged.metadata()?)),
+            owned_identity: Some(file_identity(&staged.metadata()?)),
+            role: "path-projection".into(),
+            state: "finalized".into(),
+        };
+        let mut library = Library::open_in_memory()?;
+        let operation = library.create_operation(OperationKind::PathWrite, &[file])?;
+        library.set_file_state(&operation, 0, "finalized")?;
+        library.set_operation_state(&operation, "db-committed", None)?;
+        for _ in 0..2 {
+            assert_eq!(library.recover_pending()?.unresolved.len(), 1);
+            assert_eq!(std::fs::read(&staged)?, b"only copy");
+        }
+        std::fs::rename(&staged, &destination)?;
+        assert_eq!(library.recover_pending()?.recovered_operations, [operation]);
+        assert_eq!(std::fs::read(&destination)?, b"only copy");
         Ok(())
     }
 

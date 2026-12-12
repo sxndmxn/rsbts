@@ -243,12 +243,13 @@ impl Library {
 
     /// Check the saved policy for an asset's registered root.
     pub(crate) fn require_asset_root_mutation(&self, asset_id: &str) -> Result<()> {
-        let root_id = self.conn.query_row(
-            "SELECT root_id FROM assets WHERE id = ?1",
+        let (root_id, path) = self.conn.query_row(
+            "SELECT root_id, absolute_path FROM assets WHERE id = ?1",
             [asset_id],
-            |row| row.get::<_, String>(0),
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
         )?;
-        self.require_root_mutation(&root_id)
+        self.require_root_mutation(&root_id)?;
+        self.require_path_root_mutation(Path::new(&path))
     }
 
     /// Check the nearest registered root for a file or directory.

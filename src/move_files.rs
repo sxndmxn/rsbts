@@ -22,7 +22,7 @@ impl MovePlan {
         library_dir: &Path,
         path_format: &str,
     ) -> Result<Self> {
-        let mut destinations = HashMap::<PathBuf, PathBuf>::new();
+        let mut destinations = HashMap::<String, PathBuf>::new();
         let mut tracks = Vec::new();
         for mut item in library.query_items_bounded(query, 9_999)? {
             let source = item.path.clone();
@@ -45,13 +45,19 @@ impl MovePlan {
                 .id
                 .ok_or_else(|| Error::Import("move item has no database ID".into()))?;
             let asset = library.verified_asset_for_item(item_id, &source)?;
+            library.require_asset_root_mutation(&asset.asset_id)?;
+            library.require_path_root_mutation(library_dir)?;
+            library.require_path_root_mutation(&destination)?;
             if destination.exists() || destination.is_symlink() {
                 return Err(Error::Import(format!(
                     "move destination already exists: {}",
                     destination.display()
                 )));
             }
-            if let Some(other) = destinations.insert(destination.clone(), source.clone()) {
+            if let Some(other) = destinations.insert(
+                crate::naming::destination_key(&destination)?,
+                source.clone(),
+            ) {
                 return Err(Error::Import(format!(
                     "move collision: {} and {} both map to {}",
                     other.display(),
@@ -462,6 +468,24 @@ mod tests {
         assert_eq!(report.failures.len(), 1);
         assert_eq!(std::fs::read(&source)?, b"generated audio");
         assert!(!destination_root.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn move_records_the_destination_timestamp() -> Result<()> {
+        let temporary = tempfile::tempdir()?;
+        let source = temporary.path().join("track.flac");
+        std::fs::write(&source, b"audio")?;
+        std::fs::File::open(&source)?.set_modified(std::time::SystemTime::UNIX_EPOCH)?;
+        let mut library = library_with_item(&source, None)?;
+        let root = temporary.path().join("output");
+        let plan = MovePlan::build(&library, &Query::all(), &root, "$title")?;
+        assert_eq!(MoveExecutor::new(&mut library, root).execute(plan).moved, 1);
+        let item = &library.query_items(&Query::all())?[0];
+        assert_eq!(
+            item.mtime,
+            crate::timestamp::file_timestamp(item.path.metadata()?.modified()?)?
+        );
         Ok(())
     }
 

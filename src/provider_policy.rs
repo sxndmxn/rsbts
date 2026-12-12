@@ -1,7 +1,7 @@
 //! Source-scoped provider adapters and licensing gates.
 
 use std::collections::BTreeMap;
-use std::io::BufRead;
+use std::io::{BufRead, Read as _};
 
 use serde::{Deserialize, Serialize};
 
@@ -160,12 +160,34 @@ impl<'de> Deserialize<'de> for AcousticFingerprint {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct RecordingCandidate {
     provider: String,
     recording_id: String,
     score: Confidence,
     scope: EvidenceScope,
+}
+
+impl<'de> Deserialize<'de> for RecordingCandidate {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Evidence {
+            provider: String,
+            recording_id: String,
+            score: Confidence,
+            scope: EvidenceScope,
+        }
+        let evidence = Evidence::deserialize(deserializer)?;
+        if evidence.provider != "acoustid" || evidence.scope != EvidenceScope::Recording {
+            return Err(serde::de::Error::custom(
+                "Expected AcoustID recording evidence.",
+            ));
+        }
+        Self::acoustid(evidence.recording_id, evidence.score.get())
+            .map_err(serde::de::Error::custom)
+    }
 }
 
 impl RecordingCandidate {
@@ -244,7 +266,7 @@ impl Library {
     /// remain cached rather than being forced onto the wrong release.
     pub fn ingest_discogs_cc0_jsonl<R, F>(
         &self,
-        reader: R,
+        mut reader: R,
         mut resolve_release: F,
     ) -> Result<DiscogsImportReport>
     where
@@ -252,21 +274,47 @@ impl Library {
         F: FnMut(u64) -> Result<Option<EntityId>>,
     {
         let mut report = DiscogsImportReport::default();
-        for line in reader.lines() {
-            let line = line?;
+        let mut buffer = String::new();
+        loop {
+            buffer.clear();
+            // Allow the record limit and a two-byte line ending.
+            if reader
+                .by_ref()
+                .take(MAX_DUMP_RECORD_BYTES as u64 + 2)
+                .read_line(&mut buffer)?
+                == 0
+            {
+                break;
+            }
+            let line = buffer
+                .strip_suffix("\r\n")
+                .or_else(|| buffer.strip_suffix('\n'))
+                .unwrap_or(&buffer);
             if line.is_empty() || line.len() > MAX_DUMP_RECORD_BYTES {
                 return Err(Error::Provider(
                     "Discogs dump record is empty or exceeds 16 MiB".into(),
                 ));
             }
-            let record: DiscogsReleaseRecord = serde_json::from_str(&line)?;
+            let record: DiscogsReleaseRecord = serde_json::from_str(line)?;
             record.validate()?;
             report.parsed = report.parsed.saturating_add(1);
             let entity = resolve_release(record.id)?;
+            let request_key = format!("cc0-dump-release:{}", record.id);
+            // Keep the original snapshot unbound if a later import resolves the release.
+            let unbound = self.conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM provider_snapshots
+                 WHERE provider = 'discogs' AND request_key = ?1 AND entity_type IS NULL
+                   AND entity_id IS NULL AND payload = ?2)",
+                rusqlite::params![request_key, line.as_bytes()],
+                |row| row.get::<_, bool>(0),
+            )?;
             self.store_provider_snapshot(
                 "discogs",
-                &format!("cc0-dump-release:{}", record.id),
-                entity.as_ref().map(|id| (EntityKind::Release, id)),
+                &request_key,
+                entity
+                    .as_ref()
+                    .filter(|_| !unbound)
+                    .map(|id| (EntityKind::Release, id)),
                 &DataLicense::Cc0,
                 line.as_bytes(),
                 true,
@@ -386,6 +434,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn discogs_reader_stops_at_the_record_limit() -> Result<()> {
+        let library = Library::open_in_memory()?;
+        let mut data = Cursor::new(vec![b'x'; MAX_DUMP_RECORD_BYTES + 4096]);
+        assert!(library
+            .ingest_discogs_cc0_jsonl(&mut data, |_| Ok(None))
+            .is_err());
+        assert!(data.position() <= MAX_DUMP_RECORD_BYTES as u64 + 2);
+        Ok(())
+    }
+
+    #[test]
+    fn recording_candidate_json_checks_the_provider_and_identifier() -> Result<()> {
+        let original = RecordingCandidate::acoustid("recording", 0.9)?;
+        let value = serde_json::to_value(&original)?;
+        assert_eq!(
+            serde_json::from_value::<RecordingCandidate>(value.clone())?,
+            original
+        );
+        for (field, invalid) in [("provider", "unknown"), ("recording_id", " ")] {
+            let mut changed = value.clone();
+            changed[field] = serde_json::json!(invalid);
+            assert!(serde_json::from_value::<RecordingCandidate>(changed).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn discogs_dump_preserves_multivalue_fields_and_separates_styles() -> Result<()> {
         let library = Library::open_in_memory()?;
         let entity = EntityId::new();
@@ -403,6 +478,8 @@ mod tests {
             "future_field": {"retained": true}
         })
         .to_string();
+        let unresolved = library.ingest_discogs_cc0_jsonl(Cursor::new(&line), |_| Ok(None))?;
+        assert_eq!(unresolved.counts(), (1, 0, 1));
         let report = library.ingest_discogs_cc0_jsonl(Cursor::new(format!("{line}\n")), |_id| {
             Ok(Some(entity.clone()))
         })?;

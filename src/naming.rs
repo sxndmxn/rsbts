@@ -104,6 +104,12 @@ pub fn collision_key(value: &str) -> String {
     value.nfd().case_fold().nfkd().case_fold().nfkd().collect()
 }
 
+pub(crate) fn destination_key(path: &Path) -> Result<String> {
+    path.to_str()
+        .map(collision_key)
+        .ok_or_else(|| Error::PathFormat("The destination must have a UTF-8 path.".into()))
+}
+
 pub fn sanitize_relative_path(path: &Path, profile: NamingProfile) -> Result<PathBuf> {
     if path.is_absolute() {
         return Err(Error::PathFormat("rendered path must be relative".into()));

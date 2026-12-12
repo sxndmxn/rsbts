@@ -1,6 +1,5 @@
 //! Journaled embedded and external artwork projections derived from retained originals.
 
-use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
 use jiff::Timestamp;
@@ -8,7 +7,7 @@ use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use crate::artwork::validate_artwork;
+use crate::artwork::{read_artwork, validate_artwork};
 use crate::asset::{digest_reader, FileDigests};
 use crate::db::{file_identity, file_object_identity, JournalFile, Library, OperationKind};
 use crate::failpoints;
@@ -431,6 +430,7 @@ impl Library {
         let root_record = self.library_root(&target_root_id)?;
         root_record.require_safe_mutation()?;
         let root_path = root_record.path().to_path_buf();
+        self.require_path_root_mutation(&target_path)?;
         if root_path.join(&target_relative_path) != target_path {
             return Err(Error::Artwork(
                 "external artwork root-relative identity diverged".into(),
@@ -609,6 +609,7 @@ impl Library {
                 "external artwork asset root or path changed after preview".into(),
             ));
         }
+        self.require_path_root_mutation(&plan.target_path)?;
         let root_record = self.library_root(&plan.target_root_id)?;
         root_record.require_safe_mutation()?;
         if root_record.path() != plan.root_path
@@ -746,7 +747,10 @@ impl<'a> EmbeddedArtworkExecutor<'a> {
         let original_bytes = plan
             .original
             .as_ref()
-            .map(|original| std::fs::read(&original.path))
+            .map(|original| {
+                let parent = AnchoredRoot::open(anchored_parent(&original.path)?)?;
+                read_artwork(&parent, &original.path)
+            })
             .transpose()?;
         if let (Some(bytes), Some(original)) = (&original_bytes, &plan.original) {
             let validated = validate_artwork(bytes)?;
@@ -1079,7 +1083,7 @@ impl<'a> ExternalArtworkExecutor<'a> {
                     &file_object_identity(metadata),
                 )
             })?;
-            let bytes = read_root_file(root, staged)?;
+            let bytes = read_artwork(root, staged)?;
             let validated = validate_artwork(&bytes)?;
             if validated.mime() != source.mime
                 || validated.sha256() != source.sha256
@@ -1118,7 +1122,7 @@ impl<'a> ExternalArtworkExecutor<'a> {
             let published = root.entry_metadata(&plan.target_path)?;
             let published_identity = file_identity(&published);
             let published_digests = digest_reader(root.open_file(&plan.target_path)?)?;
-            let validated = validate_artwork(&read_root_file(root, &plan.target_path)?)?;
+            let validated = validate_artwork(&read_artwork(root, &plan.target_path)?)?;
             if &published_identity != expected_identity
                 || published_digests != *expected_digests
                 || validated.mime() != plan.target_mime
@@ -1349,7 +1353,7 @@ fn revalidate_external_target(
     let root = AnchoredRoot::open(root_path)?;
     let metadata = root.entry_metadata(target_path)?;
     let digests = digest_reader(root.open_file(target_path)?)?;
-    let artwork = validate_artwork(&read_root_file(&root, target_path)?)?;
+    let artwork = validate_artwork(&read_artwork(&root, target_path)?)?;
     if !metadata.is_file()
         || metadata.file_type().is_symlink()
         || file_identity(&metadata) != expected_identity
@@ -1363,13 +1367,6 @@ fn revalidate_external_target(
         ));
     }
     Ok(())
-}
-
-fn read_root_file(root: &AnchoredRoot, path: &Path) -> Result<Vec<u8>> {
-    let mut file = root.open_file(path)?;
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)?;
-    Ok(bytes)
 }
 
 fn require_compatible_artwork_extension(path: &Path, mime: &str) -> Result<()> {
@@ -1444,7 +1441,7 @@ fn revalidate_original(original: &OriginalArtwork) -> Result<()> {
             "retained artwork source changed after verification".into(),
         ));
     }
-    let bytes = std::fs::read(&original.path)?;
+    let bytes = read_artwork(&root, &original.path)?;
     let validated = validate_artwork(&bytes)?;
     if validated.mime() != original.mime || validated.sha256() != original.sha256 {
         return Err(Error::Artwork(

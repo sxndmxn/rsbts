@@ -734,7 +734,9 @@ async fn import(
     } else {
         planner.plan(paths).await
     };
-    let preview = serde_json::to_value(&plan)?;
+    let preview = (output != OutputFormat::Text)
+        .then(|| serde_json::to_value(&plan))
+        .transpose()?;
     let mut execution = Vec::new();
     let mut partial = !plan.scan_issues.is_empty();
     if output == OutputFormat::Text {
@@ -1034,7 +1036,10 @@ fn print_album_plan(plan: &AlbumPlan, streams: &mut Streams<'_>) -> CliResult<()
         );
     }
     if !plan.candidate_set_complete {
-        eprintln!("  Provider candidate set is incomplete; fuzzy acceptance is disabled");
+        errln!(
+            streams,
+            "  The provider result is incomplete. Review the candidates."
+        );
     }
     if plan.candidates.is_empty() {
         outln!(
@@ -1048,7 +1053,8 @@ fn print_album_plan(plan: &AlbumPlan, streams: &mut Streams<'_>) -> CliResult<()
         let margin = confidence
             .runner_up_margin
             .map_or_else(|| "unknown".into(), |value| format!("{:.1}", value * 100.0));
-        println!(
+        outln!(
+            streams,
             "  [{}] {} — {} | total {:.1}% (recording {:.1}, release-group {:.1}, exact-release {:.1}; artist {:.1}, album {:.1}, tracks {:.1}, provider {:.1}; margin {margin}){}",
             index + 1,
             terminal_safe(&candidate.release.artist),
@@ -1063,10 +1069,72 @@ fn print_album_plan(plan: &AlbumPlan, streams: &mut Streams<'_>) -> CliResult<()
             confidence.provider * 100.0,
             if confidence.high_confidence { " [passes score gates; review required]" } else { "" }
         );
-        if index == 0 {
-            for failure in &confidence.gate_failures {
-                outln!(streams, "      gate: {}", terminal_safe(failure));
+        print_candidate_changes(plan, candidate, streams)?;
+        for failure in &confidence.gate_failures {
+            outln!(streams, "      gate: {}", terminal_safe(failure));
+        }
+    }
+    Ok(())
+}
+
+fn print_candidate_changes(
+    plan: &AlbumPlan,
+    candidate: &rsbts::import::ScoredCandidate,
+    streams: &mut Streams<'_>,
+) -> CliResult<()> {
+    let release = &candidate.release;
+    outln!(
+        streams,
+        "      {} / {}",
+        terminal_safe(&release.provider),
+        terminal_safe(&release.external_id)
+    );
+    let mut difference = |field: &str, before: &str, after: &str| -> CliResult<()> {
+        if before != after {
+            outln!(
+                streams,
+                "      {field}  {} -> {}",
+                terminal_safe(before),
+                terminal_safe(after)
+            );
+        }
+        Ok(())
+    };
+    difference("Album", &plan.source_album, &release.title)?;
+    difference("Album artist", &plan.source_artist, &release.artist)?;
+    for assignment in &candidate.track_matches {
+        let Some(item) = plan.items.get(assignment.item_index) else {
+            continue;
+        };
+        let Some(track) = release.tracks.get(assignment.track_index) else {
+            continue;
+        };
+        let index = assignment.item_index + 1;
+        difference(&format!("Track {index} title"), &item.title, &track.title)?;
+        difference(
+            &format!("Track {index} artist"),
+            &item.artist,
+            &track.artist,
+        )?;
+        let position =
+            |number: Option<u32>| number.map_or_else(|| "unknown".to_owned(), |n| n.to_string());
+        for (field, before, after) in [
+            ("number", item.track, track.number),
+            ("disc", item.disc, track.disc),
+        ] {
+            if before != after {
+                difference(
+                    &format!("Track {index} {field}"),
+                    &position(before),
+                    &position(after),
+                )?;
             }
+        }
+        if let Some(year) = release.year.filter(|year| Some(*year) != item.year) {
+            let source = item
+                .year
+                .map_or_else(|| "unknown".to_owned(), |n| n.to_string());
+            difference(&format!("Track {index} year"), &source, &year.to_string())?;
         }
     }
     Ok(())
@@ -1843,6 +1911,16 @@ fn migrate_beets(
         || config.library.database.clone(),
         std::path::Path::to_path_buf,
     );
+    if let Some(path) = output_config {
+        if std::path::absolute(path).map_err(Error::from)?
+            == std::path::absolute(&output_database).map_err(Error::from)?
+        {
+            return Err(Error::Config(
+                "Use different paths for the database and the configuration file.".into(),
+            )
+            .into());
+        }
+    }
     if output_database.exists() || output_database.is_symlink() {
         return Err(Error::Config(format!(
             "migration output database already exists: {}",
@@ -2917,6 +2995,32 @@ mod tests {
             lookup_error: None,
             singleton: false,
         })
+    }
+
+    #[test]
+    fn match_review_shows_differences_and_failures_for_each_candidate(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut plan = decision_plan()?;
+        let mut second = plan.candidates[0].clone();
+        second.release.title = "Reissue\n2026".into();
+        second.release.external_id = "release-2".into();
+        second.confidence.high_confidence = false;
+        second
+            .confidence
+            .gate_failures
+            .push("The country differs.".into());
+        plan.candidates.push(second);
+        plan.candidate_set_complete = false;
+        let mut output = Vec::new();
+        let mut diagnostics = Vec::new();
+        super::print_album_plan(&plan, &mut Streams::new(&mut output, &mut diagnostics))?;
+        let text = std::str::from_utf8(&output)?;
+        assert!(text.contains("release-1"));
+        assert!(text.contains("release-2"));
+        assert!(text.contains("Album -> Reissue\\n2026"));
+        assert!(text.contains("The country differs."));
+        assert!(std::str::from_utf8(&diagnostics)?.contains("incomplete"));
+        Ok(())
     }
 
     #[test]

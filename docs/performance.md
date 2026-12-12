@@ -114,7 +114,7 @@ cargo test --locked --lib query::tests
 ```
 
 The final checks also pass with the complete implementation.
-The full suite runs 440 tests and leaves the release benchmark disabled by default.
+The test count depends on the platform. The default suite skips the release benchmark.
 The release benchmark above runs that test separately.
 The disposable command workflow checks preview, import, query, audit, update, modification, removal preview, and confirmed cleanup.
 The source audio remains unchanged after catalog removal.

@@ -452,21 +452,31 @@ impl Library {
         checked_label(provider, "provider")?;
         checked_label(request_key, "request key")?;
         let sha256 = format!("{:x}", Sha256::digest(payload));
-        let existing = self
-            .conn
-            .query_row(
-                "SELECT id FROM provider_snapshots
-                 WHERE provider = ?1 AND request_key = ?2 AND content_sha256 = ?3",
-                params![provider, request_key, sha256],
-                |row| row.get::<_, String>(0),
-            )
-            .optional()?;
-        let id = existing.map_or_else(EntityId::new, EntityId);
         let (entity_type, entity_id) = entity.map_or((None, None), |(kind, id)| {
             (Some(kind.as_str()), Some(id.as_str()))
         });
+        let stored_license = license.as_storage();
+        let existing = self.conn.query_row(
+            "SELECT id, entity_type IS ?4 AND entity_id IS ?5 AND data_license = ?6 AND complete = ?7
+             FROM provider_snapshots WHERE provider = ?1 AND request_key = ?2 AND content_sha256 = ?3",
+            params![provider, request_key, sha256, entity_type, entity_id, stored_license, complete],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?)),
+        ).optional()?;
+        if let Some((id, matches)) = existing {
+            if !matches {
+                return Err(Error::Provider(
+                    "The stored snapshot has a different entity, license, or completion state."
+                        .into(),
+                ));
+            }
+            return Ok(SnapshotReceipt {
+                id: EntityId::parse(id)?,
+                sha256,
+            });
+        }
+        let id = EntityId::new();
         self.conn.execute(
-            "INSERT OR IGNORE INTO provider_snapshots
+            "INSERT INTO provider_snapshots
              (id, provider, request_key, entity_type, entity_id, retrieved_at,
               data_license, content_sha256, compression, payload, complete)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'none', ?9, ?10)",
@@ -477,7 +487,7 @@ impl Library {
                 entity_type,
                 entity_id,
                 crate::format_timestamp(Timestamp::now()),
-                license.as_storage(),
+                stored_license,
                 sha256,
                 payload,
                 complete
@@ -1411,6 +1421,50 @@ mod tests {
             .preview_claim_resolution(EntityKind::Release, &entity, "title")?
             .ok_or_else(|| Error::Catalog("missing manual diff".into()))?;
         assert_eq!(manual_diff.after(), &ValueState::Known(json!("My title")));
+        Ok(())
+    }
+
+    #[test]
+    fn manual_match_locks_require_revocation_before_replacement() -> Result<()> {
+        let library = Library::open_in_memory()?;
+        let root = EntityId::new();
+        let asset = EntityId::new();
+        let first = EntityId::new();
+        let replacement = EntityId::new();
+        library.conn.execute(
+            "INSERT INTO library_roots VALUES (?1, '/music', 'online', '{}', '2026-01-01', '2026-01-01')",
+            [root.as_str()],
+        )?;
+        library.conn.execute(
+            "INSERT INTO assets (id, root_id, relative_path, absolute_path, role, managed,
+                verification_state, first_seen_at)
+             VALUES (?1, ?2, 'track.flac', '/music/track.flac', 'track', 1, 'unverified', '2026-01-01')",
+            params![asset.as_str(), root.as_str()],
+        )?;
+        let evidence = serde_json::json!({"source": "booklet"});
+        let save = |entity| {
+            library.save_manual_match_lock(&asset, IdentityLevel::Release, entity, &evidence)
+        };
+        save(&first)?;
+        assert!(save(&replacement).is_err());
+        let active = || {
+            library.conn.query_row(
+                "SELECT entity_id, evidence_json FROM manual_match_locks
+             WHERE file_asset_id = ?1 AND revoked_at IS NULL",
+                [asset.as_str()],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            )
+        };
+        assert_eq!(active()?, (first.as_str().to_owned(), evidence.to_string()));
+        library.revoke_manual_match_lock(&asset, IdentityLevel::Release)?;
+        assert!(library
+            .revoke_manual_match_lock(&asset, IdentityLevel::Release)
+            .is_err());
+        save(&replacement)?;
+        assert_eq!(
+            active()?,
+            (replacement.as_str().to_owned(), evidence.to_string())
+        );
         Ok(())
     }
 
