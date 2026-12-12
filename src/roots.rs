@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use chrono::Utc;
+use jiff::Timestamp;
 use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -150,7 +150,7 @@ impl RootCapabilities {
             no_replace_rename: platform_has_noreplace(),
             symlink_safe_resolution: platform_has_safe_resolution(),
             max_component_bytes: 255,
-            observed_at: chrono::Utc::now().to_rfc3339(),
+            observed_at: crate::format_timestamp(Timestamp::now()),
         })
     }
 
@@ -303,7 +303,7 @@ impl Library {
         }
         let capabilities = RootCapabilities::detect(path)?;
         let id = RootId::new();
-        let now = Utc::now().to_rfc3339();
+        let now = crate::format_timestamp(Timestamp::now());
         self.conn.execute(
             "INSERT INTO library_roots
              (id, path, state, capabilities_json, created_at, updated_at)
@@ -408,7 +408,7 @@ impl Library {
                 id.as_str(),
                 state.as_str(),
                 serde_json::to_string(&capabilities)?,
-                Utc::now().to_rfc3339()
+                crate::format_timestamp(Timestamp::now())
             ],
         )?;
         if changed != 1 {

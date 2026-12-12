@@ -123,10 +123,9 @@ impl<'a> MoveExecutor<'a> {
     }
 
     fn move_one(&mut self, track: &PlannedTrack) -> Result<()> {
-        let item_id = track
-            .item
-            .id
-            .ok_or_else(|| Error::Import("move item has no database ID".into()))?;
+        let item_id = self
+            .library
+            .require_current_file_plan(&track.item, &track.source)?;
         let asset = self
             .library
             .verified_asset_for_item(item_id, &track.source)?;
@@ -232,9 +231,9 @@ fn staging_path(destination: &Path, id: uuid::Uuid) -> Result<PathBuf> {
     ))
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(target_os = "linux", target_os = "android")))]
 mod tests {
-    use chrono::Utc;
+    use jiff::Timestamp;
 
     use super::*;
     use crate::db::OperationKind;
@@ -260,8 +259,8 @@ mod tests {
             file_size: Some(metadata.len()),
             track_external_id: None,
             release_external_id: None,
-            added: Utc::now(),
-            mtime: metadata.modified()?.into(),
+            added: Timestamp::now(),
+            mtime: crate::timestamp::file_timestamp(metadata.modified()?)?,
             singleton: true,
             extended: ExtendedMetadata::default(),
         };
@@ -272,7 +271,27 @@ mod tests {
         Ok(library)
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn move_rejects_catalog_changes_after_preview() -> Result<()> {
+        let temporary = tempfile::tempdir()?;
+        let source = temporary.path().join("original.flac");
+        let destination = temporary.path().join("organized");
+        std::fs::write(&source, b"test audio")?;
+        let mut library = library_with_item(&source, Some(temporary.path()))?;
+        let plan = MovePlan::build(&library, &Query::all(), &destination, "$artist/$title")?;
+        let id = plan.tracks[0]
+            .item
+            .id
+            .ok_or_else(|| Error::Query("Missing ID".into()))?;
+        library.modify_item(id, &["title=Revised".into()])?;
+        let report = MoveExecutor::new(&mut library, destination.clone()).execute(plan);
+        assert_eq!(report.moved, 0);
+        assert_eq!(report.failures.len(), 1);
+        assert_eq!(std::fs::read(source)?, b"test audio");
+        assert!(!destination.exists());
+        Ok(())
+    }
+
     #[test]
     fn move_rejects_disabled_source_roots() -> Result<()> {
         use crate::roots::RootState;
@@ -305,7 +324,6 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
     fn move_rejects_disabled_destination_roots() -> Result<()> {
         use crate::roots::RootState;
@@ -338,7 +356,6 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
     fn move_rejects_disabled_child_roots() -> Result<()> {
         use crate::roots::RootState;
@@ -374,7 +391,6 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
     fn move_planning_requires_explicit_verification_of_legacy_assets() -> Result<()> {
         let temporary = tempfile::tempdir()?;
@@ -407,7 +423,6 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
     fn move_planning_preserves_a_replaced_managed_file() -> Result<()> {
         let temporary = tempfile::tempdir()?;
@@ -427,7 +442,6 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
     fn move_execution_rechecks_stored_verification() -> Result<()> {
         let temporary = tempfile::tempdir()?;
@@ -451,7 +465,6 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
     fn moves_managed_files_and_updates_the_catalog_path() -> Result<()> {
         let temporary = tempfile::tempdir()?;
@@ -478,8 +491,8 @@ mod tests {
             file_size: Some(metadata.len()),
             track_external_id: None,
             release_external_id: None,
-            added: Utc::now(),
-            mtime: metadata.modified()?.into(),
+            added: Timestamp::now(),
+            mtime: crate::timestamp::file_timestamp(metadata.modified()?)?,
             singleton: true,
             extended: ExtendedMetadata::default(),
         };

@@ -5,7 +5,7 @@
 
 use std::fmt;
 
-use chrono::{DateTime, NaiveDate, Utc};
+use jiff::Timestamp;
 use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
@@ -112,8 +112,8 @@ impl PartialDate {
             && !value.starts_with("0000")
             && match value.len() {
                 4 => true,
-                7 => NaiveDate::parse_from_str(&format!("{value}-01"), "%Y-%m-%d").is_ok(),
-                10 => NaiveDate::parse_from_str(&value, "%Y-%m-%d").is_ok(),
+                7 => format!("{value}-01").parse::<jiff::civil::Date>().is_ok(),
+                10 => value.parse::<jiff::civil::Date>().is_ok(),
                 _ => false,
             };
         if valid {
@@ -230,7 +230,7 @@ pub struct MetadataClaim {
     source_kind: String,
     source_provider: Option<String>,
     source_reference: Option<String>,
-    retrieved_at: DateTime<Utc>,
+    retrieved_at: Timestamp,
     confidence: Confidence,
     data_license: DataLicense,
     locked: bool,
@@ -251,7 +251,7 @@ impl<'de> Deserialize<'de> for MetadataClaim {
             source_kind: String,
             source_provider: Option<String>,
             source_reference: Option<String>,
-            retrieved_at: DateTime<Utc>,
+            retrieved_at: Timestamp,
             confidence: Confidence,
             data_license: DataLicense,
             locked: bool,
@@ -303,7 +303,7 @@ impl MetadataClaim {
             source_kind,
             source_provider,
             source_reference,
-            retrieved_at: Utc::now(),
+            retrieved_at: Timestamp::now(),
             confidence,
             data_license,
             locked,
@@ -476,7 +476,7 @@ impl Library {
                 request_key,
                 entity_type,
                 entity_id,
-                Utc::now().to_rfc3339(),
+                crate::format_timestamp(Timestamp::now()),
                 license.as_storage(),
                 sha256,
                 payload,
@@ -505,7 +505,7 @@ impl Library {
                 claim.source_kind,
                 claim.source_provider,
                 claim.source_reference,
-                claim.retrieved_at.to_rfc3339(),
+                crate::format_timestamp(claim.retrieved_at),
                 claim.confidence.get(),
                 claim.data_license.as_storage(),
                 claim.locked
@@ -600,7 +600,7 @@ impl Library {
                 value,
                 diff.winning_claim_id.as_str(),
                 diff.policy_version,
-                Utc::now().to_rfc3339()
+                crate::format_timestamp(Timestamp::now())
             ],
         )?;
         Ok(())
@@ -739,7 +739,7 @@ impl Library {
                 )));
             }
         }
-        let now = Utc::now().to_rfc3339();
+        let now = crate::format_timestamp(Timestamp::now());
         let transaction = self.conn.unchecked_transaction()?;
         for diff in &plan.diffs {
             let (state, value) = diff.after.storage_parts()?;
@@ -855,7 +855,7 @@ impl Library {
                 level.as_str(),
                 entity_id.as_str(),
                 evidence,
-                Utc::now().to_rfc3339()
+                crate::format_timestamp(Timestamp::now())
             ],
         )?;
         if changed == 1 {
@@ -875,7 +875,11 @@ impl Library {
         let changed = self.conn.execute(
             "UPDATE manual_match_locks SET revoked_at = ?3
              WHERE file_asset_id = ?1 AND identity_level = ?2 AND revoked_at IS NULL",
-            params![asset_id.as_str(), level.as_str(), Utc::now().to_rfc3339()],
+            params![
+                asset_id.as_str(),
+                level.as_str(),
+                crate::format_timestamp(Timestamp::now())
+            ],
         )?;
         if changed == 1 {
             Ok(())

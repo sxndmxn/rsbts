@@ -54,7 +54,7 @@ pub const fn hit(name: &'static str) -> Result<()> {
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(target_os = "linux", target_os = "android")))]
 pub fn run_recording<T>(operation: impl FnOnce() -> Result<T>) -> (Result<T>, Vec<&'static str>) {
     STATE.with(|slot| *slot.borrow_mut() = Some(State::default()));
     let result = operation();
@@ -88,7 +88,7 @@ pub fn run_failing<T>(
 }
 
 /// Inject an operating-system I/O error at a recorded boundary.
-#[cfg(test)]
+#[cfg(all(test, any(target_os = "linux", target_os = "android")))]
 pub fn run_failing_io<T>(
     fail_at: usize,
     raw_os_error: i32,

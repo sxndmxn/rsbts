@@ -1,0 +1,6 @@
+
+# Only the unpublished fuzz tests use the LLVM runtime in this crate.
+# The upstream README identifies the NCSA license for the libfuzzer directory.
+[[licenses.exceptions]]
+crate = "libfuzzer-sys@=0.4.13"
+allow = ["NCSA"]

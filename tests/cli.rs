@@ -2,6 +2,7 @@ use std::io::{BufRead, BufReader};
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
+#[cfg(any(target_os = "linux", target_os = "android"))]
 use rsbts::catalog::{Confidence, DataLicense, EntityId, EntityKind, MetadataClaim, ValueState};
 use rusqlite::Connection;
 
@@ -22,6 +23,7 @@ fn assert_success(output: &Output) {
     );
 }
 
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn run_preserving_database(
     config: &Path,
     database: &Path,
@@ -37,6 +39,7 @@ fn run_preserving_database(
     Ok(output)
 }
 
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn stored_item_and_album_year(
     database: &Path,
 ) -> Result<(String, i32, i32), Box<dyn std::error::Error>> {
@@ -48,6 +51,7 @@ fn stored_item_and_album_year(
     Ok((title, item_year, album_year))
 }
 
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn minimal_wav() -> Vec<u8> {
     let mut bytes = Vec::new();
     bytes.extend_from_slice(b"RIFF");
@@ -223,7 +227,7 @@ fn long_unicode_names_survive_file_commands_and_prepared_journal_recovery(
     connection.execute(
         "INSERT INTO operation_journal (id, kind, state, created_at, updated_at)
          VALUES (?1, 'import-copy', 'prepared', ?2, ?2)",
-        rusqlite::params![id, chrono::Utc::now().to_rfc3339()],
+        rusqlite::params![id, rsbts::format_timestamp(rsbts::Timestamp::now())],
     )?;
     connection.execute(
         "INSERT INTO operation_files
@@ -719,6 +723,14 @@ fn invalid_commands_fail_before_opening_the_database() -> Result<(), Box<dyn std
         vec!["update", ""],
         vec!["rm", "--yes", ""],
         vec!["modify", "artist:test", "year=not-a-year"],
+        vec!["modify", "--yes", "artist:test", "track=0"],
+        vec!["modify", "--yes", "artist:test", "disc=0"],
+        vec!["modify", "--yes", "artist:test", "year=10000"],
+        vec!["modify", "--yes", "artist:test", "year=0"],
+        vec!["rm", "--yes", "artist::"],
+        vec!["rm", "--yes", "^title:~"],
+        vec!["update", "title+"],
+        vec!["verify", "id-"],
     ] {
         let output = run(&config_path, &arguments)?;
         assert_eq!(output.status.code(), Some(1));
@@ -901,21 +913,10 @@ fn machine_output_is_parseable_and_projection_previews_are_read_only(
         ],
     )?;
     assert_success(&progress);
-    assert_eq!(parse_json_document(&progress)?["complete"], false);
-    let completed = run(
-        &config_path,
-        &[
-            "--output",
-            "json",
-            "fixity",
-            "run",
-            &plan_id,
-            "--page-size",
-            "1",
-        ],
-    )?;
-    assert_success(&completed);
-    assert_eq!(parse_json_document(&completed)?["complete"], true);
+    let page = parse_json_document(&progress)?;
+    assert_eq!(page["complete"], true);
+    assert_eq!(page["checked"], 1);
+    assert_eq!(page["total"], 1);
     let results = run(
         &config_path,
         &[

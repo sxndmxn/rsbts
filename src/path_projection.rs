@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use chrono::Utc;
+use jiff::Timestamp;
 use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -195,7 +195,7 @@ impl Library {
         let id = if persist {
             let id =
                 self.create_durable_plan(PlanKind::PathProjection, &request, &preview, Some(1))?;
-            let now = Utc::now().to_rfc3339();
+            let now = crate::format_timestamp(Timestamp::now());
             let transaction = self.conn.unchecked_transaction()?;
             transaction.execute(
                 "INSERT INTO projection_plans
@@ -251,7 +251,10 @@ impl Library {
         self.approve_durable_plan(plan.id())?;
         self.conn.execute(
             "UPDATE projection_plans SET approved_at = ?2 WHERE id = ?1",
-            params![plan.id().as_str(), Utc::now().to_rfc3339()],
+            params![
+                plan.id().as_str(),
+                crate::format_timestamp(Timestamp::now())
+            ],
         )?;
         Ok(())
     }
@@ -430,7 +433,7 @@ impl Library {
             &plan.sha256,
             &plan.entry_identity,
         )?;
-        let now = Utc::now().to_rfc3339();
+        let now = crate::format_timestamp(Timestamp::now());
         let transaction = self.conn.unchecked_transaction()?;
         if transaction.execute(
             "UPDATE assets
@@ -618,7 +621,7 @@ fn path_text(path: &Path) -> Result<&str> {
         .ok_or_else(|| Error::PathFormat("path is not valid UTF-8".into()))
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(target_os = "linux", target_os = "android")))]
 mod tests {
     use super::*;
     use crate::failpoints;
@@ -636,7 +639,7 @@ mod tests {
         let library = Library::open_in_memory()?;
         let root_id = RootId::new();
         let capabilities = RootCapabilities::detect(root)?;
-        let now = Utc::now().to_rfc3339();
+        let now = crate::format_timestamp(Timestamp::now());
         library.conn.execute(
             "INSERT INTO library_roots
              (id, path, state, capabilities_json, created_at, updated_at)
@@ -671,7 +674,6 @@ mod tests {
         Ok((library, asset_id))
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
     fn path_projection_requires_approval_and_updates_root_relative_identity() -> Result<()> {
         let temporary = tempfile::tempdir()?;
@@ -697,7 +699,6 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
     fn root_policy_blocks_path_execution_after_approval() -> Result<()> {
         for state in [RootState::Offline, RootState::ReadOnly, RootState::Degraded] {
@@ -731,7 +732,6 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
     fn root_policy_blocks_path_execution_after_root_path_changes() -> Result<()> {
         let temporary = tempfile::tempdir()?;
@@ -766,7 +766,6 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
     fn path_execution_rechecks_collisions_created_by_another_plan() -> Result<()> {
         let temporary = tempfile::tempdir()?;
@@ -819,7 +818,6 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
     fn changed_path_plan_cannot_reuse_approval() -> Result<()> {
         let temporary = tempfile::tempdir()?;
@@ -851,19 +849,16 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
     fn typed_approval_rejects_changed_path_content() -> Result<()> {
         require_changed_path_approval(false)
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
     fn typed_approval_rejects_changed_path_evidence() -> Result<()> {
         require_changed_path_approval(true)
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
     fn require_changed_path_approval(change_evidence: bool) -> Result<()> {
         let temporary = tempfile::tempdir()?;
         let root = temporary.path().join("library");
@@ -899,7 +894,6 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
     fn changed_path_evidence_cannot_start_execution() -> Result<()> {
         let temporary = tempfile::tempdir()?;
@@ -929,7 +923,6 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
     fn path_execution_rechecks_reviewed_root_identity_in_plan() -> Result<()> {
         let temporary = tempfile::tempdir()?;
@@ -959,7 +952,6 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
     fn path_execution_rechecks_reviewed_root_identity_in_catalog() -> Result<()> {
         let temporary = tempfile::tempdir()?;
@@ -990,7 +982,6 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
     fn equivalent_stored_root(library: &Library, id: &RootId, path: &Path) -> Result<RootId> {
         let alias = RootId::new();
         library.conn.execute(
@@ -1003,7 +994,6 @@ mod tests {
         Ok(alias)
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
     fn every_path_projection_boundary_preserves_one_verified_copy() -> Result<()> {
         let recording = tempfile::tempdir()?;

@@ -3,7 +3,7 @@
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -272,7 +272,10 @@ impl Library {
         let changed = self.conn.execute(
             "UPDATE projection_plans SET approved_at = ?2
              WHERE id = ?1 AND approved_at IS NULL",
-            params![plan.id().as_str(), Utc::now().to_rfc3339()],
+            params![
+                plan.id().as_str(),
+                crate::format_timestamp(Timestamp::now())
+            ],
         )?;
         if changed == 1 {
             Ok(())
@@ -532,7 +535,10 @@ impl Library {
         let changed = self.conn.execute(
             "UPDATE projection_plans SET approved_at = ?2
              WHERE id = ?1 AND approved_at IS NULL",
-            params![plan.id().as_str(), Utc::now().to_rfc3339()],
+            params![
+                plan.id().as_str(),
+                crate::format_timestamp(Timestamp::now())
+            ],
         )?;
         if changed == 1 {
             Ok(())
@@ -855,8 +861,8 @@ impl<'a> EmbeddedArtworkExecutor<'a> {
         after: &TagSnapshot,
     ) -> Result<()> {
         let metadata = root.entry_metadata(&plan.audio_path)?;
-        let mtime: DateTime<Utc> = metadata.modified()?.into();
-        let now = Utc::now().to_rfc3339();
+        let mtime: Timestamp = crate::timestamp::file_timestamp(metadata.modified()?)?;
+        let now = crate::format_timestamp(Timestamp::now());
         let transaction = self.library.conn.transaction()?;
         let changed = transaction.execute(
             "UPDATE assets SET byte_size = ?1, blake3 = ?2, sha256 = ?3,
@@ -868,7 +874,7 @@ impl<'a> EmbeddedArtworkExecutor<'a> {
                 digests.byte_size(),
                 digests.blake3(),
                 digests.sha256(),
-                mtime.to_rfc3339(),
+                crate::format_timestamp(mtime),
                 identity,
                 serde_json::to_string(media)?,
                 essence,
@@ -885,7 +891,11 @@ impl<'a> EmbeddedArtworkExecutor<'a> {
         transaction.execute(
             "UPDATE items SET file_size = ?1, mtime = ?2
              WHERE id IN (SELECT item_id FROM item_assets WHERE asset_id = ?3)",
-            params![digests.byte_size(), mtime.to_rfc3339(), plan.audio_asset_id],
+            params![
+                digests.byte_size(),
+                crate::format_timestamp(mtime),
+                plan.audio_asset_id
+            ],
         )?;
         transaction.execute(
             "DELETE FROM asset_relationships
@@ -1150,9 +1160,10 @@ impl<'a> ExternalArtworkExecutor<'a> {
         let retained_absolute = path_utf8(retained_previous)?;
         let target_absolute = path_utf8(&plan.target_path)?;
         let target_relative = path_utf8(&plan.target_relative_path)?;
-        let now = Utc::now().to_rfc3339();
-        let retained_mtime =
-            DateTime::<Utc>::from(std::fs::metadata(retained_previous)?.modified()?).to_rfc3339();
+        let now = crate::format_timestamp(Timestamp::now());
+        let retained_mtime = crate::format_timestamp(crate::timestamp::file_timestamp(
+            std::fs::metadata(retained_previous)?.modified()?,
+        )?);
         let transaction = self.library.conn.transaction()?;
         let changed = transaction.execute(
             "UPDATE assets SET relative_path = ?2, absolute_path = ?3,
@@ -1177,7 +1188,7 @@ impl<'a> ExternalArtworkExecutor<'a> {
             if let (Some(source), Some((identity, digests))) = (&plan.original, replacement) {
                 let asset_id = uuid::Uuid::new_v4().to_string();
                 let metadata = std::fs::metadata(&plan.target_path)?;
-                let mtime: DateTime<Utc> = metadata.modified()?.into();
+                let mtime: Timestamp = crate::timestamp::file_timestamp(metadata.modified()?)?;
                 transaction.execute(
                     "INSERT INTO assets
                  (id, root_id, relative_path, absolute_path, role, managed,
@@ -1193,7 +1204,7 @@ impl<'a> ExternalArtworkExecutor<'a> {
                         digests.byte_size(),
                         digests.blake3(),
                         digests.sha256(),
-                        mtime.to_rfc3339(),
+                        crate::format_timestamp(mtime),
                         identity,
                         now,
                     ],
@@ -1465,12 +1476,12 @@ fn sibling_path(path: &Path, operation: uuid::Uuid, role: &str) -> Result<PathBu
     Ok(crate::fsops::bounded_sibling_path(path, staged))
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(target_os = "linux", target_os = "android")))]
 mod tests {
     use std::io::Cursor;
 
-    use chrono::Utc;
     use image::{DynamicImage, ImageBuffer, ImageFormat, Rgb};
+    use jiff::Timestamp;
 
     use super::*;
     use crate::roots::RootState;
@@ -1527,7 +1538,7 @@ mod tests {
             year: Some(2026),
             artpath: None,
             external_id: None,
-            added: Utc::now(),
+            added: Timestamp::now(),
             extended: crate::ExtendedMetadata::default(),
         };
         let item = Item {
@@ -1548,8 +1559,8 @@ mod tests {
             file_size: Some(metadata.len()),
             track_external_id: None,
             release_external_id: None,
-            added: Utc::now(),
-            mtime: metadata.modified()?.into(),
+            added: Timestamp::now(),
+            mtime: crate::timestamp::file_timestamp(metadata.modified()?)?,
             singleton: false,
             extended: crate::ExtendedMetadata::default(),
         };
@@ -1581,7 +1592,7 @@ mod tests {
         let relative = artwork
             .strip_prefix(&root_path)
             .map_err(|_strip_error| Error::Artwork("test artwork is outside root".into()))?;
-        let now = Utc::now().to_rfc3339();
+        let now = crate::format_timestamp(Timestamp::now());
         library.conn.execute(
             "INSERT INTO assets
              (id, root_id, relative_path, absolute_path, role, managed,
@@ -1597,7 +1608,9 @@ mod tests {
                 art_digest.byte_size(),
                 art_digest.blake3(),
                 art_digest.sha256(),
-                DateTime::<Utc>::from(art_metadata.modified()?).to_rfc3339(),
+                crate::format_timestamp(crate::timestamp::file_timestamp(
+                    art_metadata.modified()?
+                )?),
                 file_identity(&art_metadata),
                 now,
             ],
@@ -1648,7 +1661,7 @@ mod tests {
         let digest = crate::asset::digest_file(path)?;
         let artwork = validate_artwork(&std::fs::read(path)?)?;
         let id = uuid::Uuid::new_v4().to_string();
-        let now = Utc::now().to_rfc3339();
+        let now = crate::format_timestamp(Timestamp::now());
         library.conn.execute(
             "INSERT INTO assets
              (id, root_id, relative_path, absolute_path, role, managed,
@@ -1664,7 +1677,7 @@ mod tests {
                 digest.byte_size(),
                 digest.blake3(),
                 digest.sha256(),
-                DateTime::<Utc>::from(metadata.modified()?).to_rfc3339(),
+                crate::format_timestamp(crate::timestamp::file_timestamp(metadata.modified()?)?),
                 file_identity(&metadata),
                 now,
             ],
@@ -1694,7 +1707,6 @@ mod tests {
         Ok(id)
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
     fn external_artwork_replace_and_remove_retain_every_version() -> Result<()> {
         let temporary = tempfile::tempdir()?;
@@ -1745,7 +1757,6 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
     fn root_policy_blocks_external_artwork_planning() -> Result<()> {
         for state in [RootState::Offline, RootState::ReadOnly, RootState::Degraded] {
@@ -1776,7 +1787,6 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
     fn root_policy_blocks_external_artwork_execution_after_approval() -> Result<()> {
         for state in [RootState::Offline, RootState::ReadOnly, RootState::Degraded] {
@@ -1812,7 +1822,6 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
     fn root_policy_blocks_embedded_artwork_planning() -> Result<()> {
         for state in [RootState::Offline, RootState::ReadOnly, RootState::Degraded] {
@@ -1840,7 +1849,6 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
     fn root_policy_blocks_embedded_artwork_execution_after_approval() -> Result<()> {
         for state in [RootState::Offline, RootState::ReadOnly, RootState::Degraded] {
@@ -1873,7 +1881,6 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
     fn changed_embedded_artwork_plan_cannot_reuse_approval() -> Result<()> {
         let temporary = tempfile::tempdir()?;
@@ -1904,7 +1911,6 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
     fn changed_external_artwork_plan_cannot_reuse_approval() -> Result<()> {
         let temporary = tempfile::tempdir()?;
@@ -1938,19 +1944,16 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
     fn typed_approval_rejects_changed_embedded_artwork_content() -> Result<()> {
         require_changed_embedded_artwork_approval(false)
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
     fn typed_approval_rejects_changed_embedded_artwork_evidence() -> Result<()> {
         require_changed_embedded_artwork_approval(true)
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
     fn typed_approval_rejects_changed_embedded_artwork_source() -> Result<()> {
         let temporary = tempfile::tempdir()?;
@@ -1973,7 +1976,6 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
     fn require_changed_embedded_artwork_approval(change_evidence: bool) -> Result<()> {
         let temporary = tempfile::tempdir()?;
         let audio = temporary.path().join("track.wav");
@@ -2006,19 +2008,16 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
     fn typed_approval_rejects_changed_external_artwork_content() -> Result<()> {
         require_changed_external_artwork_approval(false)
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
     fn typed_approval_rejects_changed_external_artwork_evidence() -> Result<()> {
         require_changed_external_artwork_approval(true)
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
     fn typed_approval_rejects_changed_external_artwork_source() -> Result<()> {
         let temporary = tempfile::tempdir()?;
@@ -2044,7 +2043,6 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
     fn require_changed_external_artwork_approval(change_evidence: bool) -> Result<()> {
         let temporary = tempfile::tempdir()?;
         let audio = temporary.path().join("track.wav");
@@ -2080,7 +2078,6 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
     fn external_artwork_rejects_an_ancestor_root_substitution() -> Result<()> {
         for state in [RootState::Offline, RootState::Online] {
@@ -2122,7 +2119,6 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
     fn embedded_front_replace_and_remove_are_approved_journaled_projections() -> Result<()> {
         let temporary = tempfile::tempdir()?;
@@ -2171,7 +2167,6 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
     fn every_embedded_artwork_boundary_recovers_without_losing_audio() -> Result<()> {
         fn one(fail_at: Option<usize>) -> Result<Vec<&'static str>> {
@@ -2233,7 +2228,6 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
     fn every_external_artwork_boundary_retains_the_previous_projection() -> Result<()> {
         fn one(fail_at: Option<usize>) -> Result<Vec<&'static str>> {

@@ -2,9 +2,9 @@ use std::fmt::Display;
 use std::io::{self, IsTerminal, Write};
 use std::path::PathBuf;
 
-use chrono::Utc;
 use dialoguer::{Confirm, Select};
 use num_traits::ToPrimitive;
+use rsbts::Timestamp;
 
 use rsbts::catalog::{EntityId, EntityKind};
 use rsbts::config::Config;
@@ -604,7 +604,7 @@ fn preflight_fixity(action: &FixityCommand) -> Result<()> {
         } => {
             FixitySchedule::validate_interval(
                 std::time::Duration::from_secs(*interval_seconds),
-                Utc::now(),
+                Timestamp::now(),
             )?;
         }
         FixityCommand::Due { limit } => {
@@ -2473,7 +2473,7 @@ fn fixity_command(
             let id = library.schedule_fixity(
                 mode,
                 std::time::Duration::from_secs(*interval_seconds),
-                Utc::now(),
+                Timestamp::now(),
             )?;
             if output == OutputFormat::Text {
                 println!("Created {mode:?} fixity schedule {}", id.as_str());
@@ -2485,7 +2485,7 @@ fn fixity_command(
             }
         }
         FixityCommand::Due { limit } => {
-            let plans = library.plan_due_fixity(Utc::now(), *limit)?;
+            let plans = library.plan_due_fixity(Timestamp::now(), *limit)?;
             if output == OutputFormat::Json {
                 emit(output, &plans)?;
             } else if output == OutputFormat::Jsonl {
@@ -2705,12 +2705,11 @@ fn emit<T: serde::Serialize>(output: OutputFormat, value: &T) -> Result<()> {
 }
 
 fn parse_query(query: &[String]) -> Result<Query> {
-    if query.iter().any(|term| term.trim().is_empty()) {
-        return Err(Error::Query(
-            "an explicit query cannot be empty; omit it to select all items".into(),
-        ));
+    if query.is_empty() {
+        Ok(Query::all())
+    } else {
+        require_selection(query, "update or verify")
     }
-    Query::parse_args(query)
 }
 
 fn require_selection(query: &[String], operation: &str) -> Result<Query> {
@@ -2800,9 +2799,9 @@ mod tests {
     use std::io::{self, Write};
     use std::path::PathBuf;
 
-    use chrono::Utc;
     use rsbts::import::{AlbumPlan, ApprovalChoice, ConfidenceBreakdown, ScoredCandidate};
     use rsbts::provider::{EditionEvidence, ReleaseCandidate};
+    use rsbts::Timestamp;
     use rsbts::{AudioFormat, ExtendedMetadata, ExternalId, Item};
 
     use super::{choose_import, terminal_safe, CliError, Streams};
@@ -2875,8 +2874,8 @@ mod tests {
             file_size: Some(4),
             track_external_id: None,
             release_external_id: Some(release_id),
-            added: Utc::now(),
-            mtime: Utc::now(),
+            added: Timestamp::now(),
+            mtime: Timestamp::now(),
             singleton: false,
             extended: ExtendedMetadata::default(),
         };

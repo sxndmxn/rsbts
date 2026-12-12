@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use num_traits::ToPrimitive;
 use rusqlite::types::Value;
 use rusqlite::{Connection, OpenFlags};
@@ -187,7 +187,6 @@ fn read_table(connection: &Connection, table: &str) -> Result<Vec<SqlRow>> {
     let mut statement = connection.prepare(&sql)?;
     let names = statement
         .column_names()
-        .into_iter()
         .map(str::to_string)
         .collect::<Vec<_>>();
     let rows = statement.query_map([], |row| {
@@ -520,7 +519,7 @@ fn expand_home(path: PathBuf) -> Result<PathBuf> {
     }
 }
 
-fn timestamp(row: &SqlRow, field: &str) -> Result<DateTime<Utc>> {
+fn timestamp(row: &SqlRow, field: &str) -> Result<Timestamp> {
     let seconds = real(row, field).unwrap_or(0.0);
     if !seconds.is_finite() || seconds < 0.0 {
         return Err(Error::Import(format!("Beets {field} timestamp is invalid")));
@@ -530,10 +529,10 @@ fn timestamp(row: &SqlRow, field: &str) -> Result<DateTime<Utc>> {
         .to_i64()
         .ok_or_else(|| Error::Import(format!("Beets {field} timestamp is out of range")))?;
     let nanos = ((seconds - seconds.floor()) * 1_000_000_000.0)
-        .to_u32()
+        .to_i32()
         .ok_or_else(|| Error::Import(format!("Beets {field} timestamp is out of range")))?;
-    DateTime::from_timestamp(whole, nanos)
-        .ok_or_else(|| Error::Import(format!("Beets {field} timestamp is out of range")))
+    Timestamp::new(whole, nanos)
+        .map_err(|_error| Error::Import(format!("Beets {field} timestamp is out of range")))
 }
 
 fn required_text(row: &SqlRow, field: &str, fallback: &str) -> String {
@@ -614,7 +613,7 @@ fn partial_date(
         )));
     }
     if let (Some(year), Some(month), Some(day)) = (year, month, day) {
-        if chrono::NaiveDate::from_ymd_opt(year, u32::from(month), u32::from(day)).is_none() {
+        if !crate::timestamp::valid_calendar_date(year, month, day) {
             return Err(Error::Import(format!(
                 "Beets date fields {year_field}/{month_field}/{day_field} are invalid"
             )));

@@ -527,6 +527,11 @@ impl SortField {
 }
 
 fn parse_operation(field: &QueryField, value: &str) -> Result<FieldOperation> {
+    if matches!(value, ":" | "~") {
+        return Err(Error::Query(
+            "A pattern must contain at least one character.".into(),
+        ));
+    }
     if let Some(exact) = value.strip_prefix("=~") {
         validate_numeric_query(field, exact)?;
         return Ok(FieldOperation::ExactIgnoreCase(exact.to_string()));
@@ -737,9 +742,9 @@ fn parse_relative_date(value: &str) -> Option<String> {
     if days < 0 {
         return None;
     }
-    let duration = chrono::Duration::try_days(days)?;
-    let date = chrono::Utc::now().checked_sub_signed(duration)?;
-    Some(date.format("%Y-%m-%d").to_string())
+    let duration = jiff::SignedDuration::from_secs(days.checked_mul(86_400)?);
+    let date = jiff::Timestamp::now().checked_sub(duration).ok()?;
+    Some(date.strftime("%Y-%m-%d").to_string())
 }
 
 #[cfg(test)]

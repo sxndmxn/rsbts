@@ -1,6 +1,6 @@
 //! Durable plans and resumable provider-job state machines.
 
-use chrono::{DateTime, Duration, Utc};
+use jiff::{SignedDuration, Timestamp};
 use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -197,7 +197,7 @@ pub struct PlanEvent {
     sequence: u64,
     event_type: String,
     detail: serde_json::Value,
-    created_at: DateTime<Utc>,
+    created_at: Timestamp,
 }
 
 impl PlanEvent {
@@ -248,7 +248,7 @@ impl Library {
         progress_total: Option<u64>,
     ) -> Result<PlanId> {
         let id = PlanId::new();
-        let now = Utc::now().to_rfc3339();
+        let now = crate::format_timestamp(Timestamp::now());
         let transaction = self.conn.unchecked_transaction()?;
         transaction.execute(
             "INSERT INTO durable_plans
@@ -368,7 +368,7 @@ impl Library {
         let changed = transaction.execute(
             "UPDATE durable_plans SET cancel_requested = 1, updated_at = ?2
              WHERE id = ?1 AND state IN ('approved', 'running', 'paused')",
-            params![id.as_str(), Utc::now().to_rfc3339()],
+            params![id.as_str(), crate::format_timestamp(Timestamp::now())],
         )?;
         require_one(changed, "plan cannot be cancelled from its current state")?;
         append_plan_event(&transaction, id, "cancellation-requested", &json!({}))?;
@@ -388,7 +388,12 @@ impl Library {
              SET progress_current = ?2, resume_cursor = ?3, updated_at = ?4
              WHERE id = ?1 AND state = 'running'
                AND (progress_total IS NULL OR ?2 <= progress_total)",
-            params![id.as_str(), current, cursor, Utc::now().to_rfc3339()],
+            params![
+                id.as_str(),
+                current,
+                cursor,
+                crate::format_timestamp(Timestamp::now())
+            ],
         )?;
         require_one(changed, "invalid or stale plan progress update")?;
         append_plan_event(
@@ -422,7 +427,7 @@ impl Library {
                 id.as_str(),
                 outcome.as_str(),
                 error,
-                Utc::now().to_rfc3339()
+                crate::format_timestamp(Timestamp::now())
             ],
         )?;
         require_one(changed, "plan cannot finish from its current state")?;
@@ -525,11 +530,9 @@ impl Library {
                 sequence,
                 event_type,
                 detail: serde_json::from_str(&detail)?,
-                created_at: DateTime::parse_from_rfc3339(&created_at)
-                    .map_err(|error| {
-                        Error::Operation(format!("invalid stored plan-event timestamp: {error}"))
-                    })?
-                    .with_timezone(&Utc),
+                created_at: created_at.parse::<Timestamp>().map_err(|error| {
+                    Error::Operation(format!("invalid stored plan-event timestamp: {error}"))
+                })?,
             })
         })
         .collect()
@@ -560,7 +563,7 @@ impl Library {
         provider: &str,
         operation: &str,
         request: &serde_json::Value,
-        available_at: DateTime<Utc>,
+        available_at: Timestamp,
     ) -> Result<PlanId> {
         check_label(provider, "provider")?;
         check_label(operation, "provider operation")?;
@@ -580,7 +583,7 @@ impl Library {
             return PlanId::parse(existing);
         }
         let id = PlanId::new();
-        let now = Utc::now().to_rfc3339();
+        let now = crate::format_timestamp(Timestamp::now());
         self.conn.execute(
             "INSERT INTO provider_jobs
              (id, provider, operation, request_json, state, available_at,
@@ -591,7 +594,7 @@ impl Library {
                 provider,
                 operation,
                 request_json,
-                available_at.to_rfc3339(),
+                crate::format_timestamp(available_at),
                 now
             ],
         )?;
@@ -609,7 +612,7 @@ impl Library {
                  FROM provider_jobs
                  WHERE provider = ?1 AND state IN ('queued', 'retry') AND available_at <= ?2
                  ORDER BY available_at, id LIMIT 1",
-                params![provider, Utc::now().to_rfc3339()],
+                params![provider, crate::format_timestamp(Timestamp::now())],
                 |row| {
                     Ok((
                         row.get::<_, String>(0)?,
@@ -642,7 +645,7 @@ impl Library {
              WHERE id = ?1 AND state IN ('queued', 'retry') AND attempt_count = ?4",
             params![
                 job.id.as_str(),
-                Utc::now().to_rfc3339(),
+                crate::format_timestamp(Timestamp::now()),
                 job.attempt_count,
                 attempts
             ],
@@ -662,7 +665,7 @@ impl Library {
             params![
                 job.id.as_str(),
                 snapshot_id,
-                Utc::now().to_rfc3339(),
+                crate::format_timestamp(Timestamp::now()),
                 job.attempt_count
             ],
         )?;
@@ -678,7 +681,7 @@ impl Library {
     ) -> Result<()> {
         let state = if retriable { "retry" } else { "failed" };
         let delay_seconds = 2_i64.saturating_pow(job.attempt_count.min(10));
-        let available = Utc::now() + Duration::seconds(delay_seconds);
+        let available = Timestamp::now() + SignedDuration::from_secs(delay_seconds);
         let changed = self.conn.execute(
             "UPDATE provider_jobs
              SET state = ?2, available_at = ?3, last_error = ?4, updated_at = ?5
@@ -686,9 +689,9 @@ impl Library {
             params![
                 job.id.as_str(),
                 state,
-                available.to_rfc3339(),
+                crate::format_timestamp(available),
                 detail,
-                Utc::now().to_rfc3339(),
+                crate::format_timestamp(Timestamp::now()),
                 job.attempt_count
             ],
         )?;
@@ -703,7 +706,7 @@ impl Library {
                  SET state = 'retry', available_at = ?1, started_at = NULL,
                      last_error = 'interrupted while running', updated_at = ?1
                  WHERE state = 'running'",
-                [Utc::now().to_rfc3339()],
+                [crate::format_timestamp(Timestamp::now())],
             )
             .map_err(Into::into)
     }
@@ -724,7 +727,7 @@ fn transition_plan(
             from.as_str(),
             to.as_str(),
             cursor,
-            Utc::now().to_rfc3339()
+            crate::format_timestamp(Timestamp::now())
         ],
     )?;
     require_one(changed, "invalid or stale plan transition")
@@ -745,7 +748,7 @@ pub(crate) fn append_plan_event(
             id.as_str(),
             event_type,
             serde_json::to_string(detail)?,
-            Utc::now().to_rfc3339()
+            crate::format_timestamp(Timestamp::now())
         ],
     )?;
     Ok(())
@@ -882,7 +885,8 @@ mod tests {
     fn provider_jobs_resume_without_repeating_completed_requests() -> Result<()> {
         let library = Library::open_in_memory()?;
         let request = json!({"release": "abc"});
-        let id = library.enqueue_provider_job("test", "lookup-release", &request, Utc::now())?;
+        let id =
+            library.enqueue_provider_job("test", "lookup-release", &request, Timestamp::now())?;
         let job = library
             .claim_provider_job("test")?
             .ok_or_else(|| Error::Operation("job was not claimable".into()))?;
@@ -902,7 +906,7 @@ mod tests {
         library.complete_provider_job(&resumed, snapshot.id().as_str())?;
         assert!(library.claim_provider_job("test")?.is_none());
         assert_eq!(
-            library.enqueue_provider_job("test", "lookup-release", &request, Utc::now())?,
+            library.enqueue_provider_job("test", "lookup-release", &request, Timestamp::now())?,
             id
         );
         Ok(())

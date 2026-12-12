@@ -9,8 +9,8 @@ use std::time::SystemTime;
 #[cfg(not(unix))]
 use std::fs::OpenOptions;
 
-use chrono::Utc;
 use indicatif::{ProgressBar, ProgressStyle};
+use jiff::Timestamp;
 use num_traits::ToPrimitive;
 use pathfinding::matrix::Matrix;
 use serde::{Deserialize, Serialize};
@@ -403,7 +403,7 @@ impl<'a> ImportPlanner<'a> {
                 Error::Import(format!("cannot resolve {}: {error}", item.path.display()))
             })?;
             let metadata = std::fs::metadata(&source)?;
-            let scanned_mtime: chrono::DateTime<Utc> = metadata.modified()?.into();
+            let scanned_mtime: Timestamp = crate::timestamp::file_timestamp(metadata.modified()?)?;
             if item.file_size != Some(metadata.len()) || item.mtime != scanned_mtime {
                 return Err(Error::Import(format!(
                     "source changed after tag scanning: {}",
@@ -770,7 +770,8 @@ impl<'a> ImportExecutor<'a> {
                     track.destination.display()
                 )));
             }
-            let planned_mtime: chrono::DateTime<Utc> = track.fingerprint.modified.into();
+            let planned_mtime: Timestamp =
+                crate::timestamp::file_timestamp(track.fingerprint.modified)?;
             if track.item.file_size != Some(track.fingerprint.size)
                 || track.item.mtime != planned_mtime
             {
@@ -990,7 +991,7 @@ fn album_and_items(
             kind: "release".into(),
             value: candidate.release.external_id.clone(),
         }),
-        added: Utc::now(),
+        added: Timestamp::now(),
         extended: shared_album_metadata(&items),
     };
     (Some(album), items)
@@ -2336,8 +2337,8 @@ mod tests {
             file_size: Some(4),
             track_external_id: None,
             release_external_id: None,
-            added: Utc::now(),
-            mtime: Utc::now(),
+            added: Timestamp::now(),
+            mtime: Timestamp::now(),
             singleton: false,
             extended: crate::ExtendedMetadata::default(),
         }
@@ -3445,7 +3446,7 @@ mod tests {
         let metadata = std::fs::metadata(&source)?;
         let mut source_item = item(source.clone(), "Track", 1);
         source_item.file_size = Some(metadata.len());
-        source_item.mtime = metadata.modified()?.into();
+        source_item.mtime = crate::timestamp::file_timestamp(metadata.modified()?)?;
         let album = AlbumPlan {
             source_artist: "Black Sabbath".into(),
             source_album: "Paranoid".into(),
@@ -3587,7 +3588,7 @@ mod tests {
         let digests = digest_file(source)?;
         let mut planned_item = item(destination.clone(), "Track", 1);
         planned_item.file_size = Some(metadata.len());
-        planned_item.mtime = metadata.modified()?.into();
+        planned_item.mtime = crate::timestamp::file_timestamp(metadata.modified()?)?;
         Ok(ApprovedAlbumPlan {
             album: Some(Album {
                 id: None,
@@ -3596,7 +3597,7 @@ mod tests {
                 year: None,
                 artpath: None,
                 external_id: None,
-                added: Utc::now(),
+                added: Timestamp::now(),
                 extended: crate::ExtendedMetadata::default(),
             }),
             tracks: vec![PlannedTrack {
