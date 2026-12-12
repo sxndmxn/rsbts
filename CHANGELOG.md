@@ -6,6 +6,20 @@ breaks.
 
 ## [Unreleased]
 
+### File safety and validation
+
+- Recovery preserves files when the journal contains an unknown state.
+- Move recovery checks the destination again before it deletes the source.
+- Import and move verify file identity and record the destination timestamp.
+- Removal and purge preserve the targets of managed symbolic links.
+- File plans check nested roots, portable name collisions, and source ownership.
+- Migration preserves existing backup files.
+- Each fixity page checks the approved asset count.
+- Tag previews reject changed files. Scan warnings support invalid UTF-8 file names.
+- Provider checks reject inconsistent counts, invalid candidates, and conflicting snapshot evidence.
+- Artwork and Discogs readers limit input size. Ogg validation rejects incomplete pages.
+- The release workflow uses macOS 15 for Apple Silicon and checksums the software bill of materials.
+
 ### Changes for 0.5
 
 The Rust API now uses `rsbts::Timestamp` from Jiff.

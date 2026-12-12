@@ -167,6 +167,8 @@ impl Library {
             ));
         }
         let destination = root_path.join(&destination_relative);
+        self.require_path_root_mutation(&source)?;
+        self.require_path_root_mutation(&destination)?;
         let root = AnchoredRoot::open(&root_path)?;
         require_absent(&root, &destination)?;
         reject_collision_key(&self.conn, &root_id, asset_id, &destination_relative)?;
@@ -335,6 +337,8 @@ impl Library {
         self.require_path_projection_review(plan)?
             .require_approved()?;
         self.require_path_projection_root(plan)?;
+        self.require_path_root_mutation(&plan.source)?;
+        self.require_path_root_mutation(&plan.destination)?;
         reject_collision_key(
             &self.conn,
             plan.root_id.as_str(),
@@ -696,6 +700,29 @@ mod tests {
             |row| row.get(0),
         )?;
         assert_eq!(stored, "new/file.cue");
+        Ok(())
+    }
+
+    #[test]
+    fn path_projection_checks_nested_roots_before_preview_and_execution() -> Result<()> {
+        for directory in ["old", "new"] {
+            let temporary = tempfile::tempdir()?;
+            let root = temporary.path().join("library");
+            std::fs::create_dir(&root)?;
+            let (mut library, asset_id) = library_with_asset(&root, Path::new("old/file.cue"))?;
+            let destination = Path::new("new/file.cue");
+            let plan =
+                library.plan_path_projection(&asset_id, destination, NamingProfile::Portable)?;
+            library.approve_path_projection(&plan)?;
+            let child = library.register_root(&root.join(directory))?;
+            library.set_root_state(child.id(), RootState::ReadOnly)?;
+            assert!(library.execute_path_projection(&plan).is_err());
+            assert!(library
+                .plan_path_projection(&asset_id, destination, NamingProfile::Portable)
+                .is_err());
+            assert_eq!(std::fs::read(plan.source())?, b"path projection bytes");
+            assert!(!plan.destination().exists());
+        }
         Ok(())
     }
 

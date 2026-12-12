@@ -55,12 +55,14 @@ impl RemovalPlan {
                         )
                     })?;
                     let asset = library.verified_asset_for_item(item_id, &item.path)?;
+                    library.require_asset_root_mutation(&asset.asset_id)?;
                     files.push(fingerprint_path(&asset)?);
                 }
             }
             for (album_id, selected_count) in selected_albums {
                 if selected_count == library.album_item_count(album_id)? {
                     for asset in library.verified_assets_for_album(album_id)? {
+                        library.require_asset_root_mutation(&asset.asset_id)?;
                         files.push(fingerprint_path(&asset)?);
                     }
                 }
@@ -467,18 +469,16 @@ impl<'a> RemovalExecutor<'a> {
         }
         let existing = if plan.delete_files {
             let operation_uuid = uuid::Uuid::new_v4();
-            for file in &plan.files {
-                validate_planned_file(file)?;
-            }
             plan.files
                 .iter()
                 .map(|file| {
+                    let (content_hash, sha256) = removal_digests(file)?;
                     Ok(JournalFile {
                         source: file.path.clone(),
                         staged: quarantine_path(&file.path, operation_uuid)?,
                         destination: file.path.clone(),
-                        content_hash: Some(file.content_hash.clone()),
-                        sha256: Some(file.sha256.clone()),
+                        content_hash: Some(content_hash),
+                        sha256,
                         source_identity: Some(file.source_identity.clone()),
                         owned_identity: Some(file.source_identity.clone()),
                         role: file.role.clone(),
@@ -543,10 +543,13 @@ impl<'a> RemovalExecutor<'a> {
         };
 
         for (ordinal, file) in plan.files.iter().enumerate() {
-            if let Err(error) =
-                self.library
-                    .bind_operation_asset(&operation_id, ordinal, &file.asset_id)
-            {
+            if let Err(error) = self.library.bind_operation_asset(
+                &operation_id,
+                ordinal,
+                &file.asset_id,
+                &file.content_hash,
+                &file.sha256,
+            ) {
                 return Err(self.rollback_failed(plan_id, &operation_id, error));
             }
         }
@@ -841,19 +844,29 @@ fn fingerprint_path(asset: &StoredAssetIdentity) -> Result<PlannedRemovalFile> {
     })
 }
 
-fn validate_planned_file(file: &PlannedRemovalFile) -> Result<()> {
-    let journal = JournalFile {
-        source: file.path.clone(),
-        staged: PathBuf::new(),
-        destination: file.path.clone(),
-        content_hash: Some(file.content_hash.clone()),
-        sha256: Some(file.sha256.clone()),
-        source_identity: Some(file.source_identity.clone()),
-        owned_identity: Some(file.source_identity.clone()),
-        role: file.role.clone(),
-        state: "prepared".into(),
-    };
-    validate_journal_path(&file.path, &journal)
+fn removal_digests(file: &PlannedRemovalFile) -> Result<(String, Option<String>)> {
+    let metadata = file.path.symlink_metadata()?;
+    if file_identity(&metadata) != file.source_identity
+        || metadata.is_symlink() != (file.role == "symlink")
+    {
+        return Err(Error::Import(format!(
+            "The file changed at {}.",
+            file.path.display()
+        )));
+    }
+    let digests = digest_file(&file.path)?;
+    if digests.blake3() != file.content_hash || digests.sha256() != file.sha256 {
+        return Err(Error::Import(format!(
+            "The content changed at {}.",
+            file.path.display()
+        )));
+    }
+    // The catalog identifies the audio. Quarantine and purge operate on the link itself.
+    if metadata.is_symlink() {
+        Ok((journal_hash_path(&file.path, "symlink")?, None))
+    } else {
+        Ok((file.content_hash.clone(), Some(file.sha256.clone())))
+    }
 }
 
 fn validate_journal_path(path: &Path, file: &JournalFile) -> Result<()> {

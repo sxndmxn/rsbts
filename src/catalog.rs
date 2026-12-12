@@ -452,21 +452,31 @@ impl Library {
         checked_label(provider, "provider")?;
         checked_label(request_key, "request key")?;
         let sha256 = format!("{:x}", Sha256::digest(payload));
-        let existing = self
-            .conn
-            .query_row(
-                "SELECT id FROM provider_snapshots
-                 WHERE provider = ?1 AND request_key = ?2 AND content_sha256 = ?3",
-                params![provider, request_key, sha256],
-                |row| row.get::<_, String>(0),
-            )
-            .optional()?;
-        let id = existing.map_or_else(EntityId::new, EntityId);
         let (entity_type, entity_id) = entity.map_or((None, None), |(kind, id)| {
             (Some(kind.as_str()), Some(id.as_str()))
         });
+        let stored_license = license.as_storage();
+        let existing = self.conn.query_row(
+            "SELECT id, entity_type IS ?4 AND entity_id IS ?5 AND data_license = ?6 AND complete = ?7
+             FROM provider_snapshots WHERE provider = ?1 AND request_key = ?2 AND content_sha256 = ?3",
+            params![provider, request_key, sha256, entity_type, entity_id, stored_license, complete],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?)),
+        ).optional()?;
+        if let Some((id, matches)) = existing {
+            if !matches {
+                return Err(Error::Provider(
+                    "The stored snapshot has a different entity, license, or completion state."
+                        .into(),
+                ));
+            }
+            return Ok(SnapshotReceipt {
+                id: EntityId::parse(id)?,
+                sha256,
+            });
+        }
+        let id = EntityId::new();
         self.conn.execute(
-            "INSERT OR IGNORE INTO provider_snapshots
+            "INSERT INTO provider_snapshots
              (id, provider, request_key, entity_type, entity_id, retrieved_at,
               data_license, content_sha256, compression, payload, complete)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'none', ?9, ?10)",
@@ -477,7 +487,7 @@ impl Library {
                 entity_type,
                 entity_id,
                 crate::format_timestamp(Timestamp::now()),
-                license.as_storage(),
+                stored_license,
                 sha256,
                 payload,
                 complete

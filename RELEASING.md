@@ -14,7 +14,13 @@ workflow. Do not publish from an uncommitted workstation tree.
    cargo test --locked --all-targets
    RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps
    cargo deny --locked check
-   cargo semver-checks --baseline-rev v0.2.0
+   cargo deny --locked --manifest-path benchmarks/Cargo.toml --config deny.toml check
+   fuzz_policy=$(mktemp)
+   cat deny.toml fuzz/deny-exceptions.toml > "$fuzz_policy"
+   cargo deny --locked --manifest-path fuzz/Cargo.toml --config "$fuzz_policy" check
+   rm "$fuzz_policy"
+   baseline=$(git describe --tags --abbrev=0 --match 'v[0-9]*')
+   cargo semver-checks --baseline-rev "$baseline"
    cargo package --locked
    cargo check --locked --manifest-path fuzz/Cargo.toml --bins
    cargo check --locked --manifest-path benchmarks/Cargo.toml --release
@@ -26,8 +32,9 @@ workflow. Do not publish from an uncommitted workstation tree.
 4. Commit the final version and changelog, create an annotated tag, and push it:
 
    ```bash
-   git tag -a v0.4.0 -m "rsbts 0.4.0"
-   git push origin v0.4.0
+   version=$(cargo pkgid --locked | sed 's/.*[#@]//')
+   git tag -a "v$version" -m "rsbts $version"
+   git push origin "v$version"
    ```
 
 5. The release workflow builds four archives, generates CycloneDX JSON,

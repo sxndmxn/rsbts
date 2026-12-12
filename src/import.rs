@@ -2,7 +2,6 @@
 
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -72,8 +71,16 @@ pub struct ImportOptions {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ScanIssue {
+    #[serde(serialize_with = "serialize_scan_path")]
     pub path: PathBuf,
     pub message: String,
+}
+
+fn serialize_scan_path<S: serde::Serializer>(
+    path: &Path,
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    serializer.serialize_str(&path.to_string_lossy())
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -324,6 +331,7 @@ impl<'a> ImportPlanner<'a> {
             };
             match lookup {
                 Ok(page) => {
+                    let complete = page.is_complete();
                     let lookup_error = (!page.errors.is_empty()).then(|| {
                         page.errors
                             .iter()
@@ -337,12 +345,12 @@ impl<'a> ImportPlanner<'a> {
                         candidates: score_candidates(
                             &group.items,
                             page.candidates,
-                            page.complete,
+                            complete,
                             self.options.auto_accept_threshold,
                             self.options.runner_up_margin,
                         ),
                         items: group.items,
-                        candidate_set_complete: page.complete,
+                        candidate_set_complete: complete,
                         lookup_error,
                         singleton: false,
                     });
@@ -385,18 +393,20 @@ impl<'a> ImportPlanner<'a> {
             .plan_artwork(selected, &tracks, album.as_mut(), &mut warnings)
             .await?;
 
-        Ok(Some(ApprovedAlbumPlan {
+        let approved = ApprovedAlbumPlan {
             album,
             tracks,
             artwork,
             action: self.options.action,
             library_dir: self.options.library_dir.clone(),
             warnings,
-        }))
+        };
+        validate_import_roots(self.library, &approved)?;
+        Ok(Some(approved))
     }
 
     fn plan_tracks(&self, items: Vec<Item>) -> Result<Vec<PlannedTrack>> {
-        let mut destinations = HashMap::<PathBuf, PathBuf>::new();
+        let mut destinations = HashMap::<String, PathBuf>::new();
         let mut tracks = Vec::with_capacity(items.len());
         for mut item in items {
             let source = std::fs::canonicalize(&item.path).map_err(|error| {
@@ -420,9 +430,9 @@ impl<'a> ImportPlanner<'a> {
                 let destination =
                     append_extension(&self.options.library_dir.join(relative), extension);
                 validate_destination(&self.options.library_dir, &destination)?;
+                reject_duplicate_destination(&mut destinations, &source, &destination)?;
                 destination
             };
-            reject_duplicate_destination(&mut destinations, &source, &destination)?;
 
             let digests = digest_file(&source)?;
             let content_hash = digests.blake3().to_string();
@@ -591,23 +601,7 @@ impl<'a> ImportExecutor<'a> {
         if plan.action == Action::InPlace {
             return self.execute_in_place(&plan, &active_tracks, already_managed_tracks);
         }
-        self.library.require_path_root_mutation(&plan.library_dir)?;
-        for track in &active_tracks {
-            self.library
-                .require_path_root_mutation(&track.destination)?;
-            if plan.action == Action::Move {
-                self.library
-                    .require_path_root_mutation(&std::fs::canonicalize(&track.source)?)?;
-            }
-        }
-        if let Some(artwork) = &plan.artwork {
-            if !artwork.original_already_present {
-                self.library
-                    .require_path_root_mutation(artwork.original.path())?;
-            }
-            self.library
-                .require_path_root_mutation(&artwork.destination)?;
-        }
+        validate_import_roots(self.library, &plan)?;
         RootCapabilities::detect(&plan.library_dir)?.require_safe_mutation()?;
 
         let transfer_id = uuid::Uuid::new_v4();
@@ -764,7 +758,9 @@ impl<'a> ImportExecutor<'a> {
                     track.source.display()
                 )));
             }
-            if !destinations.insert(track.destination.clone()) {
+            if plan.action != Action::InPlace
+                && !destinations.insert(crate::naming::destination_key(&track.destination)?)
+            {
                 return Err(Error::Import(format!(
                     "approved album repeats destination {}",
                     track.destination.display()
@@ -794,7 +790,7 @@ impl<'a> ImportExecutor<'a> {
         if let Some(artwork) = &plan.artwork {
             validate_destination(&plan.library_dir, &artwork.destination)?;
             validate_destination(&plan.library_dir, artwork.original.path())?;
-            if destinations.contains(&artwork.destination) {
+            if destinations.contains(&crate::naming::destination_key(&artwork.destination)?) {
                 return Err(Error::Import(format!(
                     "artwork collides with a track destination: {}",
                     artwork.destination.display()
@@ -892,7 +888,7 @@ impl<'a> ImportExecutor<'a> {
                     &artwork.content_hash,
                     &artwork.sha256,
                 )?;
-                validate_artwork(&read_anchored(root, &file.staged)?)?;
+                validate_artwork(&crate::artwork::read_artwork(root, &file.staged)?)?;
                 let staged_identity = file_identity(&root.entry_metadata(&file.staged)?);
                 self.library
                     .set_staged_file_identity(operation_id, ordinal, &staged_identity)?;
@@ -911,7 +907,7 @@ impl<'a> ImportExecutor<'a> {
             for (ordinal, file) in files.iter().enumerate().skip(tracks.len()) {
                 validate_destination(&plan.library_dir, &file.destination)?;
                 root.rename_noreplace(&file.staged, &file.destination)?;
-                validate_artwork(&read_anchored(root, &file.destination)?)?;
+                validate_artwork(&crate::artwork::read_artwork(root, &file.destination)?)?;
                 self.library
                     .set_file_state(operation_id, ordinal, "finalized")?;
             }
@@ -942,6 +938,33 @@ struct AlbumGroup {
     artist: String,
     album: String,
     singleton: bool,
+}
+
+fn validate_import_roots(library: &Library, plan: &ApprovedAlbumPlan) -> Result<()> {
+    if plan.action == Action::InPlace || plan.tracks.iter().all(|track| track.already_managed) {
+        return Ok(());
+    }
+    library.require_path_root_mutation(&plan.library_dir)?;
+    for track in plan.tracks.iter().filter(|track| !track.already_managed) {
+        library.require_path_root_mutation(&track.destination)?;
+        if plan.action == Action::Move {
+            let source = std::fs::canonicalize(&track.source)?;
+            library.require_path_root_mutation(&source)?;
+            if library.is_managed_source(&source)? {
+                return Err(Error::Import(format!(
+                    "The catalog already manages {}. Use the move command.",
+                    source.display()
+                )));
+            }
+        }
+    }
+    if let Some(artwork) = &plan.artwork {
+        if !artwork.original_already_present {
+            library.require_path_root_mutation(artwork.original.path())?;
+        }
+        library.require_path_root_mutation(&artwork.destination)?;
+    }
+    Ok(())
 }
 
 fn selected_candidate(
@@ -1067,12 +1090,15 @@ fn shared_album_value<T: Clone + Default + PartialEq>(
 }
 
 fn reject_duplicate_destination(
-    destinations: &mut HashMap<PathBuf, PathBuf>,
+    destinations: &mut HashMap<String, PathBuf>,
     source: &Path,
     destination: &Path,
 ) -> Result<()> {
     destinations
-        .insert(destination.to_path_buf(), source.to_path_buf())
+        .insert(
+            crate::naming::destination_key(destination)?,
+            source.to_path_buf(),
+        )
         .map_or_else(
             || Ok(()),
             |other| {
@@ -1528,6 +1554,9 @@ fn confidence_gate_failures(
 ) -> Vec<String> {
     let mut failures = candidate.confidence.gate_failures.clone();
     failures.extend(provider_score_failure(candidate.release.provider_score));
+    if !valid_release_candidate(&candidate.release) {
+        failures.push("The provider supplied invalid release or track data.".into());
+    }
     if !(0.0..=1.0).contains(&threshold) || !(0.0..=1.0).contains(&required_margin) {
         failures.push("matching thresholds are invalid".into());
     }
@@ -1623,8 +1652,33 @@ fn confidence_gate_failures(
     failures
 }
 
+fn valid_release_candidate(release: &ReleaseCandidate) -> bool {
+    let valid_text = |value: &str| !value.trim().is_empty() && !value.chars().any(char::is_control);
+    valid_text(&release.provider)
+        && valid_text(&release.external_id)
+        && valid_text(&release.title)
+        && valid_text(&release.artist)
+        && release.year.is_none_or(|year| (1..=9999).contains(&year))
+        && !release.tracks.is_empty()
+        && release.tracks.iter().all(|track| {
+            valid_text(&track.title)
+                && valid_text(&track.artist)
+                && track.number != Some(0)
+                && track.disc != Some(0)
+                && track.printed_position.as_deref().is_none_or(valid_text)
+                && track
+                    .release_track_external_id
+                    .as_deref()
+                    .is_none_or(valid_text)
+        })
+}
+
 fn provider_score_failure(score: f64) -> Option<String> {
-    (!score.is_finite()).then(|| "provider score is not finite".into())
+    if score.is_finite() {
+        (!(0.0..=1.0).contains(&score)).then(|| "The provider score is outside 0 to 1.".into())
+    } else {
+        Some("provider score is not finite".into())
+    }
 }
 
 fn common_release_id(items: &[Item]) -> Option<&ExternalId> {
@@ -2280,13 +2334,6 @@ fn verify_anchored_digests(
             path.display()
         )))
     }
-}
-
-fn read_anchored(root: &AnchoredRoot, path: &Path) -> Result<Vec<u8>> {
-    let mut input = root.open_file(path)?;
-    let mut bytes = Vec::new();
-    input.read_to_end(&mut bytes)?;
-    Ok(bytes)
 }
 
 #[cfg(test)]
@@ -3296,6 +3343,40 @@ mod tests {
     }
 
     #[test]
+    fn portable_destinations_reject_unicode_case_collisions() -> Result<()> {
+        let mut destinations = HashMap::new();
+        reject_duplicate_destination(&mut destinations, Path::new("a"), Path::new("Straße.flac"))?;
+        assert!(reject_duplicate_destination(
+            &mut destinations,
+            Path::new("b"),
+            Path::new("STRASSE.flac")
+        )
+        .is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_direct_matches_require_review() -> Result<()> {
+        let (items, release) = direct_musicbrainz_case()?;
+        for defect in 0..5 {
+            let mut candidate = release.clone();
+            match defect {
+                0 => candidate.provider_score = 1.5,
+                1 => candidate.provider_score = -0.1,
+                2 => candidate.tracks[0].number = Some(0),
+                3 => candidate.tracks[0].artist.clear(),
+                _ => candidate.tracks[0].title.clear(),
+            }
+            let scored = score_candidates(&items, vec![candidate], true, 0.70, 0.05);
+            assert!(
+                !scored[0].confidence.high_confidence,
+                "Accepted case {defect}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn non_finite_provider_scores_fail_closed() -> Result<()> {
         let release_id = ExternalId::new_typed("test", "release", "direct")?;
         let mut items = vec![
@@ -3618,6 +3699,104 @@ mod tests {
             library_dir,
             warnings: Vec::new(),
         })
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn link_removal_and_purge_preserve_the_target() -> Result<()> {
+        use crate::remove::{PurgeExecutor, PurgePlan, RemovalExecutor, RemovalPlan};
+
+        let temporary = tempfile::tempdir()?;
+        let source = temporary.path().join("source.flac");
+        std::fs::write(&source, b"audio")?;
+        let plan = approved_plan(&source, &temporary.path().join("library"), Action::Link)?;
+        let link = plan.tracks[0].destination.clone();
+        let mut library = Library::open_in_memory()?;
+        ImportExecutor::new(&mut library).execute(plan)?;
+        let removal =
+            RemovalPlan::build(&library, &crate::query::Query::all(), true)?.approve(&library)?;
+        assert_eq!(
+            RemovalExecutor::new(&mut library)
+                .execute(removal)?
+                .quarantined_files,
+            1
+        );
+        assert!(!link.is_symlink());
+        let purge = PurgePlan::build(&library, 0)?.approve(&library)?;
+        let retained = purge
+            .paths()
+            .next()
+            .ok_or_else(|| Error::Import("Missing link.".into()))?
+            .to_owned();
+        assert_eq!(std::fs::read_link(&retained)?, source);
+        std::fs::write(&source, b"updated audio")?;
+        assert_eq!(
+            PurgeExecutor::new(&mut library)
+                .execute(&purge)?
+                .purged_files,
+            1
+        );
+        assert!(!retained.is_symlink());
+        assert_eq!(std::fs::read(source)?, b"updated audio");
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn move_import_preserves_a_source_that_already_has_an_owner() -> Result<()> {
+        let temporary = tempfile::tempdir()?;
+        let source = temporary.path().join("source.flac");
+        std::fs::write(&source, b"audio")?;
+        let mut library = Library::open_in_memory()?;
+        let copy = approved_plan(&source, &temporary.path().join("first"), Action::Copy)?;
+        let managed = copy.tracks[0].destination.clone();
+        ImportExecutor::new(&mut library).execute(copy)?;
+        let plan = approved_plan(&managed, &temporary.path().join("second"), Action::Move)?;
+        assert!(ImportExecutor::new(&mut library).execute(plan).is_err());
+        assert_eq!(std::fs::read(&managed)?, b"audio");
+        assert_eq!(library.stats()?.tracks, 1);
+        assert!(!temporary.path().join("second").exists());
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn import_commit_rejects_an_identical_replacement() -> Result<()> {
+        let temporary = tempfile::tempdir()?;
+        let source = temporary.path().join("source.flac");
+        std::fs::write(&source, b"audio")?;
+        let plan = approved_plan(&source, &temporary.path().join("library"), Action::Copy)?;
+        let track = &plan.tracks[0];
+        let destination = &track.destination;
+        let mut library = Library::open_in_memory()?;
+        let file = JournalFile {
+            source: source.clone(),
+            staged: destination.with_extension("stage"),
+            destination: destination.clone(),
+            content_hash: Some(track.fingerprint.content_hash.clone()),
+            sha256: Some(track.fingerprint.sha256.clone()),
+            source_identity: Some(track.fingerprint.identity.clone()),
+            owned_identity: None,
+            role: "track".into(),
+            state: "prepared".into(),
+        };
+        let id =
+            library.create_operation(OperationKind::ImportCopy, std::slice::from_ref(&file))?;
+        stage_relocation(&library, &id, &plan.library_dir, track, &file)?;
+        std::fs::rename(destination, temporary.path().join("original"))?;
+        std::fs::copy(&source, destination)?;
+        let result = library.commit_import_at_root_with_artwork(
+            &id,
+            plan.album.as_ref(),
+            std::slice::from_ref(&track.item),
+            Some(&plan.library_dir),
+            None,
+        );
+        assert!(result.is_err());
+        assert_eq!(library.stats()?.tracks, 0);
+        assert_eq!(library.recover_pending()?.unresolved.len(), 1);
+        assert_eq!(std::fs::read(destination)?, b"audio");
+        Ok(())
     }
 
     #[cfg(any(target_os = "linux", target_os = "android"))]

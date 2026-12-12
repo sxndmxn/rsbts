@@ -479,16 +479,30 @@ fn create_verified_backup(conn: &Connection, database_path: &Path) -> Result<Pat
         .and_then(|name| name.to_str())
         .ok_or_else(|| Error::Config("database filename is not valid UTF-8".into()))?;
     let stamp = Timestamp::now().strftime("%Y%m%dT%H%M%S%.fZ");
+    #[cfg(unix)]
+    let parent = std::fs::canonicalize(if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
+    })?;
     let backup_path = parent.join(format!("{filename}.backup-{stamp}"));
-    conn.backup(
-        rusqlite::MAIN_DB,
-        &backup_path,
-        None::<fn(rusqlite::backup::Progress)>,
-    )?;
-    let backup =
-        Connection::open_with_flags(&backup_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    verify_integrity(&backup, "backup verification")?;
+    write_verified_backup(conn, &backup_path)?;
     Ok(backup_path)
+}
+
+fn write_verified_backup(conn: &Connection, path: &Path) -> Result<()> {
+    let _reservation = std::fs::File::create_new(path)?;
+    let mut backup = Connection::open_with_flags(
+        path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )?;
+    let result = rusqlite::backup::Backup::new(conn, &mut backup)?.step(-1)?;
+    if result != rusqlite::backup::StepResult::Done {
+        return Err(Error::Recovery(
+            "SQLite did not complete the migration backup.".into(),
+        ));
+    }
+    verify_integrity(&backup, "backup verification")
 }
 
 pub(crate) fn integrity_issues(conn: &Connection) -> Result<Vec<String>> {
@@ -780,6 +794,20 @@ mod tests {
         assert!(run_migrations(&mut connection, None).is_err());
         assert!(!table_exists(&connection, "_migrations")?);
         assert!(!table_exists(&connection, "operation_journal")?);
+        Ok(())
+    }
+
+    #[test]
+    fn migration_backup_preserves_an_existing_database() -> Result<()> {
+        let temporary = tempfile::tempdir()?;
+        let path = temporary.path().join("existing.db");
+        Connection::open(&path)?.execute_batch("CREATE TABLE original(id INTEGER);")?;
+        let original = std::fs::read(&path)?;
+        let source = Connection::open_in_memory()?;
+        source.execute_batch("CREATE TABLE other(id INTEGER);")?;
+        let result = write_verified_backup(&source, &path);
+        assert!(result.is_err());
+        assert_eq!(std::fs::read(&path)?, original);
         Ok(())
     }
 

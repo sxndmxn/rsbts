@@ -53,3 +53,36 @@ fn malformed_beets_yaml_fails_before_database_access() -> Result<(), Box<dyn std
     assert!(!output.exists());
     Ok(())
 }
+
+#[test]
+fn migration_requires_distinct_output_paths() -> Result<(), Box<dyn std::error::Error>> {
+    let temporary = tempfile::tempdir()?;
+    let source = temporary.path().join("beets.db");
+    let config = temporary.path().join("config.toml");
+    let destination = temporary.path().join("library.db");
+    std::fs::write(
+        &config,
+        "[library]\ndatabase = 'library.db'\ndirectory = 'organized'\n",
+    )?;
+    let connection = rusqlite::Connection::open(&source)?;
+    connection.execute_batch(
+        "CREATE TABLE albums (id INTEGER PRIMARY KEY);
+                              CREATE TABLE items (id INTEGER PRIMARY KEY);",
+    )?;
+    drop(connection);
+    for flag in ["--dry-run", "--yes"] {
+        let result = std::process::Command::new(env!("CARGO_BIN_EXE_rsbts"))
+            .arg("--config")
+            .arg(&config)
+            .args(["migrate", "beets", "--beets-library"])
+            .arg(&source)
+            .arg("--output-config")
+            .arg(&destination)
+            .arg(flag)
+            .output()?;
+        assert_eq!(result.status.code(), Some(1));
+        assert!(String::from_utf8(result.stderr)?.contains("different paths"));
+        assert!(!destination.exists());
+    }
+    Ok(())
+}

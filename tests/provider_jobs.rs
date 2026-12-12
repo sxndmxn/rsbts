@@ -142,3 +142,87 @@ fn invalid_stored_fields_do_not_claim_the_job() -> Result<(), Box<dyn std::error
     }
     Ok(())
 }
+
+#[test]
+fn provider_jobs_require_matching_complete_evidence() -> Result<(), Box<dyn std::error::Error>> {
+    let library = Library::open_in_memory()?;
+    library.enqueue_provider_job(
+        "test",
+        "lookup",
+        &json!({"release": "one"}),
+        Timestamp::now(),
+    )?;
+    let job = library.claim_provider_job("test")?.ok_or("Missing job.")?;
+    let mut changed = serde_json::to_value(&job)?;
+    changed["request"] = json!({"release": "two"});
+    let changed = serde_json::from_value(changed)?;
+    let snapshot = library.store_provider_snapshot(
+        "test",
+        "one",
+        None,
+        &DataLicense::UserOwned,
+        b"{}",
+        true,
+    )?;
+    assert!(library
+        .fail_provider_job(&changed, "failure", false)
+        .is_err());
+    assert!(library
+        .complete_provider_job(&changed, snapshot.id().as_str())
+        .is_err());
+    for (provider, complete) in [("other", true), ("test", false)] {
+        let invalid = library.store_provider_snapshot(
+            provider,
+            "partial",
+            None,
+            &DataLicense::UserOwned,
+            b"{}",
+            complete,
+        )?;
+        assert!(library
+            .complete_provider_job(&job, invalid.id().as_str())
+            .is_err());
+    }
+    library.complete_provider_job(&job, snapshot.id().as_str())?;
+    Ok(())
+}
+
+#[test]
+fn repeated_snapshot_rejects_conflicting_provenance() -> Result<(), Box<dyn std::error::Error>> {
+    use rsbts::catalog::{EntityId, EntityKind};
+    let library = Library::open_in_memory()?;
+    let original = library.store_provider_snapshot(
+        "test",
+        "one",
+        None,
+        &DataLicense::UserOwned,
+        b"{}",
+        true,
+    )?;
+    let entity = EntityId::new();
+    for (license, target, complete) in [
+        (DataLicense::Cc0, None, true),
+        (
+            DataLicense::UserOwned,
+            Some((EntityKind::Release, &entity)),
+            true,
+        ),
+        (DataLicense::UserOwned, None, false),
+    ] {
+        assert!(library
+            .store_provider_snapshot("test", "one", target, &license, b"{}", complete)
+            .is_err());
+    }
+    assert_eq!(
+        library.store_provider_snapshot(
+            "test",
+            "one",
+            None,
+            &DataLicense::UserOwned,
+            b"{}",
+            true
+        )?,
+        original
+    );
+    Ok(())
+}

@@ -734,7 +734,9 @@ async fn import(
     } else {
         planner.plan(paths).await
     };
-    let preview = serde_json::to_value(&plan)?;
+    let preview = (output != OutputFormat::Text)
+        .then(|| serde_json::to_value(&plan))
+        .transpose()?;
     let mut execution = Vec::new();
     let mut partial = !plan.scan_issues.is_empty();
     if output == OutputFormat::Text {
@@ -1843,6 +1845,16 @@ fn migrate_beets(
         || config.library.database.clone(),
         std::path::Path::to_path_buf,
     );
+    if let Some(path) = output_config {
+        if std::path::absolute(path).map_err(Error::from)?
+            == std::path::absolute(&output_database).map_err(Error::from)?
+        {
+            return Err(Error::Config(
+                "Use different paths for the database and the configuration file.".into(),
+            )
+            .into());
+        }
+    }
     if output_database.exists() || output_database.is_symlink() {
         return Err(Error::Config(format!(
             "migration output database already exists: {}",

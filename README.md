@@ -120,6 +120,8 @@ the same selection policy applies during `--dry-run`.
 Existing-tag imports skip online metadata lookups during preview and execution.
 Unreadable files with recognized audio extensions produce scan warnings and exit status 2.
 This also applies to unreadable files supplied as explicit paths.
+For invalid UTF-8 file names, scan warnings show replacement characters.
+The catalog excludes these paths.
 Updates retain the catalog title when the file has no title tag.
 Internal temporary and quarantine names remain within the 255-byte filename limit.
 Tag writes preserve display artist credits separately from native artist lists.
@@ -129,7 +131,8 @@ with candidate facts. Candidate metadata availability alone earns no credit.
 Label and catalog checks include repeated native values.
 Missing candidate facts remain unknown.
 Conflicting identifiers or edition facts require review, even with a shared release ID.
-Non-finite provider scores always reject unattended acceptance.
+Unattended acceptance requires a valid candidate, a finite score from 0 to 1,
+consistent result counts, and no provider errors.
 Release-ID checks include extended metadata and supported legacy aliases.
 Equivalent MusicBrainz UUID spellings represent the same identity.
 
@@ -289,7 +292,10 @@ records. Files restored during rollback remain eligible for a later purge.
 Successful recovery updates the journal and linked active plan in one transaction.
 Committed work completes the plan. Rolled-back work fails the plan.
 Recovery preserves terminal plans and their existing events.
-Uncertain file ownership leaves the operation pending for review.
+Unknown journal states and uncertain ownership leave the operation pending for review.
+Before source deletion, move recovery checks the destination through its parent directory handle.
+Removal and purge of a managed symbolic link preserve its target.
+Migration stops if a file already occupies the backup path.
 
 Database symbolic links use the resolved database path for locking and writes.
 On Unix, rsbts rejects database files with multiple hard links.
@@ -298,12 +304,17 @@ Registered roots must be online for import, move, tag, artwork, path, ancillary,
 removal, and purge file changes.
 Catalog-only import and removal remain available when a root is offline.
 Purge checks the retained file's original root policy.
-Import, move, and ancillary operations check each destination for disabled child roots.
+File operations check the registered root and applicable child roots.
+Import and move reject equivalent Unicode destination names within the same file plan.
+Use `move` for files in the catalog. Import with `--move` rejects these source files.
 Equivalent root paths reuse the saved identity and policy.
 
 Root paths containing `..` fail before directory creation.
 Moves require source files to match their stored verification evidence.
 Unverified or replaced files require review and explicit verification before a move.
+
+Tag write previews check the file against the catalog.
+Artwork input files have a 32 MiB limit.
 
 Tag, artwork, path, ancillary, removal, manifest, and restore execution must
 match the saved approved plan.

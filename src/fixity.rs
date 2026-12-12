@@ -659,8 +659,7 @@ impl Library {
         let changed = || {
             Error::Operation("The managed asset count changed. Create a new fixity plan.".into())
         };
-        let running = saved.state() == PlanState::Running;
-        if !running && managed_asset_count(&self.conn)? != plan.asset_count {
+        if managed_asset_count(&self.conn)? != plan.asset_count {
             return Err(changed());
         }
         self.ensure_fixity_running(plan)?;
@@ -681,10 +680,7 @@ impl Library {
         let complete = assets.len() <= page_size as usize;
         assets.truncate(page_size as usize);
         let after = checked.saturating_add(assets.len() as u64);
-        if after > plan.asset_count
-            || complete != (after == plan.asset_count)
-            || (complete && running && managed_asset_count(&self.conn)? != plan.asset_count)
-        {
+        if after > plan.asset_count || complete != (after == plan.asset_count) {
             return Err(changed());
         }
         let mut results: Vec<(FixityResult, ObservedEvidence)> = Vec::with_capacity(assets.len());
@@ -1533,6 +1529,28 @@ mod tests {
             library.durable_plan(plan.id())?.state(),
             PlanState::Cancelled
         );
+        Ok(())
+    }
+
+    #[test]
+    fn fixity_checks_the_asset_count_before_intermediate_pages() -> Result<()> {
+        let temporary = tempfile::tempdir()?;
+        let mut library = Library::open_in_memory()?;
+        for index in 0..4 {
+            let path = temporary.path().join(format!("{index}.wav"));
+            std::fs::write(&path, wav(1))?;
+            add_item(&mut library, &path, index)?;
+        }
+        let plan = library.plan_fixity(FixityMode::Deep)?;
+        library.approve_fixity(&plan)?;
+        let first = library.run_fixity_page(&plan, 1)?;
+        library.conn.execute(
+            "UPDATE assets SET managed = 0 WHERE id = ?1",
+            [first.results()[0].asset_id()],
+        )?;
+        let before = fixity_review_snapshot(&library, plan.id())?;
+        assert!(library.run_fixity_page(&plan, 1).is_err());
+        assert_eq!(before, fixity_review_snapshot(&library, plan.id())?);
         Ok(())
     }
 

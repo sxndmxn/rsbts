@@ -99,7 +99,7 @@ impl MetadataProvider for ProviderSet {
                 Ok(mut page) => {
                     requested = requested.saturating_add(page.requested);
                     resolved = resolved.saturating_add(page.resolved);
-                    complete &= page.complete;
+                    complete &= page.is_complete();
                     errors.extend(
                         page.errors
                             .drain(..)
@@ -267,6 +267,28 @@ mod tests {
                 .collect(),
             warnings: Mutex::new(Vec::new()),
         }
+    }
+
+    #[tokio::test]
+    async fn inconsistent_provider_counts_prevent_complete_results() -> Result<()> {
+        let mut page = SearchPage::complete(vec![release("musicbrainz", "example")]);
+        page.requested = 2;
+        let set = provider_set(vec![MockProvider {
+            name: "musicbrainz",
+            page,
+        }]);
+        let result = set
+            .search_releases(
+                &ReleaseQuery {
+                    artist: "Artist".into(),
+                    album: "Album".into(),
+                    track_count: 1,
+                },
+                5,
+            )
+            .await?;
+        assert!(!result.complete);
+        Ok(())
     }
 
     #[tokio::test]

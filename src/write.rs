@@ -25,6 +25,11 @@ pub struct TagWritePlan {
 impl TagWritePlan {
     pub fn build(library: &Library, query: &Query) -> Result<Self> {
         let mut files = Vec::new();
+        // A read-only preview has no execution phase to report individual projection errors.
+        let preview = library.conn.is_readonly(rusqlite::MAIN_DB)?
+            || library
+                .conn
+                .pragma_query_value(None, "query_only", |row| row.get::<_, bool>(0))?;
         for item in library.query_items_bounded(query, 9_999)? {
             let metadata = std::fs::symlink_metadata(&item.path)?;
             if metadata.file_type().is_symlink() || !metadata.is_file() {
@@ -32,6 +37,16 @@ impl TagWritePlan {
                     "tag writing requires a regular file: {}",
                     item.path.display()
                 )));
+            }
+            if preview {
+                let id = item
+                    .id
+                    .ok_or_else(|| Error::Import("The item has no catalog ID.".into()))?;
+                library.preview_tag_projection(
+                    id,
+                    canonical_tags(&item)?,
+                    TagProfile::ArchivalNativeRich,
+                )?;
             }
             files.push(PlannedTagWrite {
                 source_identity: file_identity(&metadata),
@@ -240,6 +255,29 @@ mod tests {
         bytes.extend_from_slice(&2_u32.to_le_bytes());
         bytes.extend_from_slice(&0_i16.to_le_bytes());
         bytes
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn tag_write_preview_rejects_a_replaced_file() -> Result<()> {
+        let temporary = tempfile::tempdir()?;
+        let path = temporary.path().join("track.wav");
+        let database = temporary.path().join("library.db");
+        std::fs::write(&path, minimal_wav())?;
+        let mut library = Library::open(&database)?;
+        let import = library.create_operation(OperationKind::ImportInPlace, &[])?;
+        library.commit_import(&import, None, &[crate::tags::read_tags(&path)?])?;
+        library.complete_operation(&import)?;
+        drop(library);
+        let snapshot = Library::open_snapshot(&database)?;
+        assert_eq!(
+            TagWritePlan::build(&snapshot, &Query::all())?.files.len(),
+            1
+        );
+        std::fs::rename(&path, temporary.path().join("old.wav"))?;
+        std::fs::write(&path, minimal_wav())?;
+        assert!(TagWritePlan::build(&snapshot, &Query::all()).is_err());
+        Ok(())
     }
 
     #[test]
