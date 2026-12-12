@@ -81,11 +81,12 @@ impl<'a> TagWriteExecutor<'a> {
     }
 
     fn write_one(&mut self, plan: &PlannedTagWrite) -> Result<()> {
+        let item_id = self
+            .library
+            .require_current_file_plan(&plan.item, &plan.item.path)?;
+        self.library
+            .verified_asset_for_item(item_id, &plan.item.path)?;
         validate_source(plan)?;
-        let item_id = plan
-            .item
-            .id
-            .ok_or_else(|| Error::Import("tag-write item has no database ID".into()))?;
         let projection = self.library.plan_tag_projection(
             item_id,
             canonical_tags(&plan.item)?,
@@ -218,7 +219,9 @@ fn validate_source(plan: &PlannedTagWrite) -> Result<()> {
 mod tests {
     use super::*;
     use crate::db::OperationKind;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     use crate::{AudioFormat, ExtendedMetadata, PartialDate};
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     use chrono::Utc;
 
     fn minimal_wav() -> Vec<u8> {
@@ -237,6 +240,31 @@ mod tests {
         bytes.extend_from_slice(&2_u32.to_le_bytes());
         bytes.extend_from_slice(&0_i16.to_le_bytes());
         bytes
+    }
+
+    #[test]
+    fn tag_write_rejects_changes_after_preview() -> Result<()> {
+        let temporary = tempfile::tempdir()?;
+        let path = temporary.path().join("track.wav");
+        let bytes = minimal_wav();
+        std::fs::write(&path, &bytes)?;
+        let item = crate::tags::read_tags(&path)?;
+        let mut library = Library::open_in_memory()?;
+        let import = library.create_operation(OperationKind::ImportInPlace, &[])?;
+        library.commit_import(&import, None, &[item])?;
+        library.complete_operation(&import)?;
+        let plan = TagWritePlan::build(&library, &Query::all())?;
+        let id = plan.files[0]
+            .item
+            .id
+            .ok_or_else(|| Error::Query("Missing ID".into()))?;
+        library.modify_item(id, &["title=Revised".into()])?;
+        let report = TagWriteExecutor::new(&mut library).execute(plan);
+        assert_eq!(report.written, 0);
+        assert_eq!(report.failures.len(), 1);
+        assert!(report.failures[0].error.contains("Catalog data changed"));
+        assert_eq!(std::fs::read(path)?, bytes);
+        Ok(())
     }
 
     #[test]

@@ -2705,12 +2705,11 @@ fn emit<T: serde::Serialize>(output: OutputFormat, value: &T) -> Result<()> {
 }
 
 fn parse_query(query: &[String]) -> Result<Query> {
-    if query.iter().any(|term| term.trim().is_empty()) {
-        return Err(Error::Query(
-            "an explicit query cannot be empty; omit it to select all items".into(),
-        ));
+    if query.is_empty() {
+        Ok(Query::all())
+    } else {
+        require_selection(query, "update or verify")
     }
-    Query::parse_args(query)
 }
 
 fn require_selection(query: &[String], operation: &str) -> Result<Query> {

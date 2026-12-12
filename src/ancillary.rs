@@ -662,8 +662,10 @@ fn path_text(path: &Path) -> Result<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     use crate::fixity::{FixityMode, FixityResultState};
 
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     fn planned_ancillary_fixture(directory: &Path) -> Result<(Library, AncillaryImportPlan)> {
         let source = directory.join("disc.cue");
         std::fs::write(&source, b"FILE track.flac WAVE")?;
@@ -682,6 +684,7 @@ mod tests {
         Ok((library, plan))
     }
 
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     fn approved_ancillary_fixture(directory: &Path) -> Result<(Library, AncillaryImportPlan)> {
         let (library, plan) = planned_ancillary_fixture(directory)?;
         library.approve_ancillary_import(&plan)?;

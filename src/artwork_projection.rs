@@ -1465,7 +1465,7 @@ fn sibling_path(path: &Path, operation: uuid::Uuid, role: &str) -> Result<PathBu
     Ok(crate::fsops::bounded_sibling_path(path, staged))
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(target_os = "linux", target_os = "android")))]
 mod tests {
     use std::io::Cursor;
 
@@ -1694,7 +1694,6 @@ mod tests {
         Ok(id)
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
     fn external_artwork_replace_and_remove_retain_every_version() -> Result<()> {
         let temporary = tempfile::tempdir()?;
@@ -1745,7 +1744,6 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
     fn root_policy_blocks_external_artwork_planning() -> Result<()> {
         for state in [RootState::Offline, RootState::ReadOnly, RootState::Degraded] {
@@ -1776,7 +1774,6 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
     fn root_policy_blocks_external_artwork_execution_after_approval() -> Result<()> {
         for state in [RootState::Offline, RootState::ReadOnly, RootState::Degraded] {
@@ -1812,7 +1809,6 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
     fn root_policy_blocks_embedded_artwork_planning() -> Result<()> {
         for state in [RootState::Offline, RootState::ReadOnly, RootState::Degraded] {
@@ -1840,7 +1836,6 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
     fn root_policy_blocks_embedded_artwork_execution_after_approval() -> Result<()> {
         for state in [RootState::Offline, RootState::ReadOnly, RootState::Degraded] {
@@ -1873,7 +1868,6 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
     fn changed_embedded_artwork_plan_cannot_reuse_approval() -> Result<()> {
         let temporary = tempfile::tempdir()?;
@@ -1904,7 +1898,6 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
     fn changed_external_artwork_plan_cannot_reuse_approval() -> Result<()> {
         let temporary = tempfile::tempdir()?;
@@ -1938,19 +1931,16 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
     fn typed_approval_rejects_changed_embedded_artwork_content() -> Result<()> {
         require_changed_embedded_artwork_approval(false)
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
     fn typed_approval_rejects_changed_embedded_artwork_evidence() -> Result<()> {
         require_changed_embedded_artwork_approval(true)
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
     fn typed_approval_rejects_changed_embedded_artwork_source() -> Result<()> {
         let temporary = tempfile::tempdir()?;
@@ -1973,7 +1963,6 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
     fn require_changed_embedded_artwork_approval(change_evidence: bool) -> Result<()> {
         let temporary = tempfile::tempdir()?;
         let audio = temporary.path().join("track.wav");
@@ -2006,19 +1995,16 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
     fn typed_approval_rejects_changed_external_artwork_content() -> Result<()> {
         require_changed_external_artwork_approval(false)
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
     fn typed_approval_rejects_changed_external_artwork_evidence() -> Result<()> {
         require_changed_external_artwork_approval(true)
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
     fn typed_approval_rejects_changed_external_artwork_source() -> Result<()> {
         let temporary = tempfile::tempdir()?;
@@ -2044,7 +2030,6 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
     fn require_changed_external_artwork_approval(change_evidence: bool) -> Result<()> {
         let temporary = tempfile::tempdir()?;
         let audio = temporary.path().join("track.wav");
@@ -2080,7 +2065,6 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
     fn external_artwork_rejects_an_ancestor_root_substitution() -> Result<()> {
         for state in [RootState::Offline, RootState::Online] {
@@ -2122,7 +2106,6 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
     fn embedded_front_replace_and_remove_are_approved_journaled_projections() -> Result<()> {
         let temporary = tempfile::tempdir()?;
@@ -2171,7 +2154,6 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
     fn every_embedded_artwork_boundary_recovers_without_losing_audio() -> Result<()> {
         fn one(fail_at: Option<usize>) -> Result<Vec<&'static str>> {
@@ -2233,7 +2215,6 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
     fn every_external_artwork_boundary_retains_the_previous_projection() -> Result<()> {
         fn one(fail_at: Option<usize>) -> Result<Vec<&'static str>> {

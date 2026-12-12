@@ -1110,7 +1110,12 @@ impl Library {
         if items.is_empty() {
             return Ok(0);
         }
-        for (_id, item) in items {
+        for (id, item) in items {
+            if item.id.is_some_and(|snapshot_id| snapshot_id != *id) {
+                return Err(Error::Query(format!(
+                    "The tag snapshot has a different ID from item {id}."
+                )));
+            }
             validate_item_metadata(item)?;
             validate_metadata_positions(item.track, item.disc, &item.extended)?;
         }
@@ -1123,29 +1128,30 @@ impl Library {
             let (track_identity_changed, release_identity_changed): (bool, bool) = transaction
                 .query_row(
                     "SELECT
-                        NOT (title IS ?1 AND artist IS ?2 AND track IS ?7 AND disc IS ?8),
+                        NOT (title IS ?1 AND artist IS ?2 AND track IS ?6 AND disc IS ?7),
                         NOT (album IS ?3
                              AND COALESCE(albumartist, artist) IS COALESCE(?4, ?2)
-                             AND year IS ?6)
-                     FROM items WHERE id = ?14",
+                             AND year IS ?5)
+                     FROM items WHERE id = ?8 AND path = ?9",
                     params![
                         item.title,
                         item.artist,
                         item.album,
                         item.albumartist,
-                        item.genre,
                         item.year,
                         item.track,
                         item.disc,
-                        item.format.as_str(),
-                        item.bitrate,
-                        item.length,
-                        item.file_size,
-                        item.mtime.to_rfc3339(),
                         id,
+                        path_to_storage(&item.path)?,
                     ],
                     |row| Ok((row.get(0)?, row.get(1)?)),
-                )?;
+                )
+                .optional()?
+                .ok_or_else(|| {
+                    Error::Query(format!(
+                        "The catalog no longer contains item {id} at the specified path."
+                    ))
+                })?;
             if transaction.execute(
                 "UPDATE items SET title=?1, artist=?2, album=?3, albumartist=?4, genre=?5,
                  year=?6, track=?7, disc=?8, format=?9, bitrate=?10, length=?11,
@@ -1390,6 +1396,32 @@ impl Library {
         }
         transaction.commit()?;
         Ok(())
+    }
+
+    /// Check the catalog values that determine the file name and tags.
+    pub(crate) fn require_current_file_plan(&self, planned: &Item, source: &Path) -> Result<i64> {
+        let id = planned
+            .id
+            .ok_or_else(|| Error::Import("The file plan has no item ID.".into()))?;
+        let mut current = self
+            .conn
+            .query_row("SELECT * FROM items WHERE id = ?1", [id], row_to_item)
+            .optional()?
+            .ok_or_else(|| Error::Import(format!("The catalog no longer contains item {id}.")))?;
+        current.extended = load_extended_metadata(&self.conn, "item", id)?;
+        if current.path != source
+            || CORE_FIELDS
+                .into_iter()
+                .any(|field| core_field_value(&current, field) != core_field_value(planned, field))
+            || current.extended != planned.extended
+            || current.track_external_id != planned.track_external_id
+            || current.release_external_id != planned.release_external_id
+        {
+            return Err(Error::Import(format!(
+                "Catalog data changed for item {id}. Review the new catalog values."
+            )));
+        }
+        Ok(id)
     }
 
     pub(crate) fn verified_asset_for_item(
@@ -2369,6 +2401,22 @@ pub fn preview_modifications(items: &[Item], fields: &[String]) -> Result<Vec<It
         if changed.is_empty() {
             continue;
         }
+        let mut track = item.track;
+        let mut disc = item.disc;
+        for change in &changed {
+            let position = match change.column {
+                "track" => &mut track,
+                "disc" => &mut disc,
+                _ => continue,
+            };
+            *position = match change.value {
+                Value::Integer(value) => Some(u32::try_from(value).map_err(|_error| {
+                    Error::Query("The position is outside the permitted range.".into())
+                })?),
+                _ => None,
+            };
+        }
+        validate_metadata_positions(track, disc, &item.extended)?;
         let changes_column = |columns: &[&str]| {
             changed
                 .iter()
@@ -2513,10 +2561,19 @@ where
     if value.is_empty() {
         return Ok(Value::Null);
     }
-    value
+    let number = value
         .parse::<T>()
-        .map(|number| Value::Integer(number.into()))
-        .map_err(|_error| Error::Query(format!("{field} must be a whole number or empty")))
+        .map_err(|_error| Error::Query(format!("{field} must be a whole number or empty")))?
+        .into();
+    if field == "year" && !(1..=9999).contains(&number) {
+        return Err(Error::Query("The year must be between 1 and 9999.".into()));
+    }
+    if number == 0 {
+        return Err(Error::Query(format!(
+            "The {field} number must be positive."
+        )));
+    }
+    Ok(Value::Integer(number))
 }
 
 fn reconcile_album_membership(transaction: &Transaction<'_>, ids: &[i64]) -> Result<()> {
@@ -6464,6 +6521,21 @@ mod tests {
     }
 
     #[test]
+    fn tag_updates_require_the_original_item_and_path() -> Result<()> {
+        let (library, id) = metadata_fixture(&ExtendedMetadata::default())?;
+        let mut item = library.query_items(&Query::all())?.remove(0);
+        let original = item.title.clone();
+        item.title = "Different file".into();
+        item.id = Some(id + 1);
+        assert!(library.update_item(id, &item).is_err());
+        item.id = None;
+        item.path.set_file_name("different.flac");
+        assert!(library.update_item(id, &item).is_err());
+        assert_eq!(library.query_items(&Query::all())?[0].title, original);
+        Ok(())
+    }
+
+    #[test]
     fn failed_tag_updates_roll_back_extended_metadata() -> Result<()> {
         let metadata = ExtendedMetadata {
             label: Some("Original".into()),
@@ -6474,6 +6546,7 @@ mod tests {
         let mut changed = before.clone();
         changed.title = "Changed".into();
         changed.extended.label = Some("Changed label".into());
+        changed.id = None;
         let result = library.update_items(&[(id, changed.clone()), (id + 1, changed)]);
         assert!(result.is_err());
         let stored = library.query_items(&Query::all())?.remove(0);
@@ -6540,8 +6613,10 @@ mod tests {
                 ..ExtendedMetadata::default()
             };
             let (library, id) = metadata_fixture(&metadata)?;
-            let result =
-                library.modify_items(&[id], &["title=Must not persist".into(), field.into()]);
+            let items = library.query_items(&Query::all())?;
+            let changes = ["title=Must not persist".into(), field.into()];
+            assert!(preview_modifications(&items, &changes).is_err(), "{field}");
+            let result = library.modify_items(&[id], &changes);
             assert!(
                 result.is_err(),
                 "modification accepted a position above its total: {field}"

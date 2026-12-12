@@ -348,14 +348,18 @@ struct ObservedEvidence {
     essence: Option<String>,
 }
 
+fn managed_asset_count(connection: &rusqlite::Connection) -> Result<u64> {
+    Ok(
+        connection.query_row("SELECT COUNT(*) FROM assets WHERE managed = 1", [], |row| {
+            row.get(0)
+        })?,
+    )
+}
+
 impl Library {
-    /// Persist an audit preview; approval and execution remain separate.
+    /// Persist an audit preview. Approval and execution are separate.
     pub fn plan_fixity(&self, mode: FixityMode) -> Result<FixityPlan> {
-        let asset_count =
-            self.conn
-                .query_row("SELECT COUNT(*) FROM assets WHERE managed = 1", [], |row| {
-                    row.get::<_, u64>(0)
-                })?;
+        let asset_count = managed_asset_count(&self.conn)?;
         let request = json!({"mode": mode});
         let preview = fixity_preview(mode, asset_count, false);
         let id =
@@ -449,10 +453,7 @@ impl Library {
         }
         let transaction = self.conn.unchecked_transaction()?;
         let due = load_due_schedules(&transaction, now, limit)?;
-        let asset_count =
-            transaction.query_row("SELECT COUNT(*) FROM assets WHERE managed = 1", [], |row| {
-                row.get::<_, u64>(0)
-            })?;
+        let asset_count = managed_asset_count(&transaction)?;
         let mut plans = Vec::with_capacity(due.len());
         for schedule in due {
             let next = advance_schedule(schedule.next_run_at, schedule.interval_seconds, now)?;
@@ -654,6 +655,13 @@ impl Library {
         if saved.cancel_requested() {
             return self.cancel_fixity(plan);
         }
+        let changed = || {
+            Error::Operation("The managed asset count changed. Create a new fixity plan.".into())
+        };
+        let running = saved.state() == PlanState::Running;
+        if !running && managed_asset_count(&self.conn)? != plan.asset_count {
+            return Err(changed());
+        }
         self.ensure_fixity_running(plan)?;
         let (cursor, checked, failures) = self.conn.query_row(
             "SELECT cursor_asset_id, checked_count, failure_count
@@ -667,7 +675,17 @@ impl Library {
                 ))
             },
         )?;
-        let assets = self.fixity_asset_page(cursor.as_deref(), page_size)?;
+        // Read one extra row to detect a full final page without a second query.
+        let mut assets = self.fixity_asset_page(cursor.as_deref(), page_size + 1)?;
+        let complete = assets.len() <= page_size as usize;
+        assets.truncate(page_size as usize);
+        let after = checked.saturating_add(assets.len() as u64);
+        if after > plan.asset_count
+            || complete != (after == plan.asset_count)
+            || (complete && running && managed_asset_count(&self.conn)? != plan.asset_count)
+        {
+            return Err(changed());
+        }
         let mut results: Vec<(FixityResult, ObservedEvidence)> = Vec::with_capacity(assets.len());
         let mut new_failures = 0_u64;
         for (index, asset) in assets.iter().enumerate() {
@@ -689,7 +707,6 @@ impl Library {
             new_failures += u64::from(result.0.state != FixityResultState::Ok);
             results.push((result.0, result.1));
         }
-        let complete = assets.len() < page_size as usize;
         let progress = self.persist_fixity_page(
             plan,
             &results,
@@ -1515,6 +1532,32 @@ mod tests {
             library.durable_plan(plan.id())?.state(),
             PlanState::Cancelled
         );
+        Ok(())
+    }
+
+    #[test]
+    fn fixity_finishes_on_the_last_full_page() -> Result<()> {
+        let temporary = tempfile::tempdir()?;
+        let (library, plan) = approved_fixity_fixture(temporary.path())?;
+        let first = library.run_fixity_page(&plan, 1)?;
+        assert!(!first.complete());
+        let last = library.run_fixity_page(&plan, 1)?;
+        assert!(last.complete());
+        assert_eq!(last.checked(), last.total());
+        assert_eq!(last.cursor(), Some(last.results()[0].asset_id()));
+        assert_eq!(
+            library.durable_plan(plan.id())?.state(),
+            PlanState::Complete
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn fixity_rejects_a_smaller_collection_before_execution() -> Result<()> {
+        let temporary = tempfile::tempdir()?;
+        let (library, plan) = approved_fixity_fixture(temporary.path())?;
+        library.conn.execute("UPDATE assets SET managed = 0", [])?;
+        require_changed_fixity_rejection(&library, &plan, "removed assets")?;
         Ok(())
     }
 

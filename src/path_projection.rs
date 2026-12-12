@@ -618,7 +618,7 @@ fn path_text(path: &Path) -> Result<&str> {
         .ok_or_else(|| Error::PathFormat("path is not valid UTF-8".into()))
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(target_os = "linux", target_os = "android")))]
 mod tests {
     use super::*;
     use crate::failpoints;
@@ -671,7 +671,6 @@ mod tests {
         Ok((library, asset_id))
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
     fn path_projection_requires_approval_and_updates_root_relative_identity() -> Result<()> {
         let temporary = tempfile::tempdir()?;
@@ -697,7 +696,6 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
     fn root_policy_blocks_path_execution_after_approval() -> Result<()> {
         for state in [RootState::Offline, RootState::ReadOnly, RootState::Degraded] {
@@ -731,7 +729,6 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
     fn root_policy_blocks_path_execution_after_root_path_changes() -> Result<()> {
         let temporary = tempfile::tempdir()?;
@@ -766,7 +763,6 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
     fn path_execution_rechecks_collisions_created_by_another_plan() -> Result<()> {
         let temporary = tempfile::tempdir()?;
@@ -819,7 +815,6 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
     fn changed_path_plan_cannot_reuse_approval() -> Result<()> {
         let temporary = tempfile::tempdir()?;
@@ -851,19 +846,16 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
     fn typed_approval_rejects_changed_path_content() -> Result<()> {
         require_changed_path_approval(false)
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
     fn typed_approval_rejects_changed_path_evidence() -> Result<()> {
         require_changed_path_approval(true)
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
     fn require_changed_path_approval(change_evidence: bool) -> Result<()> {
         let temporary = tempfile::tempdir()?;
         let root = temporary.path().join("library");
@@ -899,7 +891,6 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
     fn changed_path_evidence_cannot_start_execution() -> Result<()> {
         let temporary = tempfile::tempdir()?;
@@ -929,7 +920,6 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
     fn path_execution_rechecks_reviewed_root_identity_in_plan() -> Result<()> {
         let temporary = tempfile::tempdir()?;
@@ -959,7 +949,6 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
     fn path_execution_rechecks_reviewed_root_identity_in_catalog() -> Result<()> {
         let temporary = tempfile::tempdir()?;
@@ -990,7 +979,6 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
     fn equivalent_stored_root(library: &Library, id: &RootId, path: &Path) -> Result<RootId> {
         let alias = RootId::new();
         library.conn.execute(
@@ -1003,7 +991,6 @@ mod tests {
         Ok(alias)
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
     fn every_path_projection_boundary_preserves_one_verified_copy() -> Result<()> {
         let recording = tempfile::tempdir()?;

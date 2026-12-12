@@ -623,7 +623,7 @@ fn sibling_path(path: &Path, operation: uuid::Uuid, role: &str) -> Result<PathBu
     Ok(crate::fsops::bounded_sibling_path(path, staged))
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(target_os = "linux", target_os = "android")))]
 mod tests {
     use super::*;
     use chrono::Utc;
@@ -723,7 +723,6 @@ mod tests {
         Ok((library, id))
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
     fn approved_projection_preserves_unknown_tags_audio_and_original() -> Result<()> {
         let temporary = tempfile::tempdir()?;
@@ -769,7 +768,6 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
     fn changed_tag_plan_cannot_reuse_approval() -> Result<()> {
         let temporary = tempfile::tempdir()?;
@@ -805,19 +803,16 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
     fn typed_approval_rejects_changed_tag_content() -> Result<()> {
         require_changed_tag_approval(false)
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
     fn typed_approval_rejects_changed_tag_evidence() -> Result<()> {
         require_changed_tag_approval(true)
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
     fn require_changed_tag_approval(change_evidence: bool) -> Result<()> {
         let temporary = tempfile::tempdir()?;
         let path = temporary.path().join("track.wav");
@@ -854,7 +849,6 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
     fn root_policy_blocks_tag_planning() -> Result<()> {
         for state in [RootState::Offline, RootState::ReadOnly, RootState::Degraded] {
@@ -890,7 +884,6 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
     fn root_policy_blocks_tag_execution_after_approval() -> Result<()> {
         for state in [RootState::Offline, RootState::ReadOnly, RootState::Degraded] {
@@ -931,7 +924,6 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
     fn purge_of_legacy_tag_journals_honors_root_policy() -> Result<()> {
         use crate::remove::{PurgeExecutor, PurgePlan};
@@ -981,7 +973,6 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
     fn tag_projection_rejects_approval_from_another_plan_kind() -> Result<()> {
         let temporary = tempfile::tempdir()?;
@@ -1019,7 +1010,6 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
     fn source_replacement_after_preview_is_preserved() -> Result<()> {
         let temporary = tempfile::tempdir()?;
@@ -1045,7 +1035,6 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
     fn every_tag_projection_boundary_preserves_original_or_verified_projection() -> Result<()> {
         fn one(

@@ -755,6 +755,7 @@ where
             }
             let (remainder, mut generic) = native.split_tag();
             mutate(&mut generic)?;
+            combine_ape_movement(&mut generic)?;
             media.set_ape(remainder.merge_tag(generic));
             file.seek(SeekFrom::Start(0))?;
             media.save_to(file, options)?;
@@ -1003,6 +1004,22 @@ fn expected_many(expected: &mut BTreeMap<String, Vec<String>>, key: ItemKey, val
     }
 }
 
+// Lofty reads an APE movement as a number and total pair.
+// It reads a separate movement total as a second number.
+fn combine_ape_movement(tag: &mut Tag) -> Result<()> {
+    let Some(total) = native_one(tag, ItemKey::MovementTotal)? else {
+        return Ok(());
+    };
+    let number = native_one(tag, ItemKey::MovementNumber)?;
+    tag.remove_key(ItemKey::MovementTotal);
+    put_one(
+        tag,
+        ItemKey::MovementNumber,
+        &format!("{}/{total}", number.as_deref().unwrap_or("0")),
+        "movement position",
+    )
+}
+
 fn snapshot_tagged(tagged: &lofty::file::TaggedFile) -> TagSnapshot {
     let primary = tagged.primary_tag().or_else(|| tagged.first_tag());
     let mut projected_values = BTreeMap::new();
@@ -1012,7 +1029,20 @@ fn snapshot_tagged(tagged: &lofty::file::TaggedFile) -> TagSnapshot {
                 .get_strings(*key)
                 .flat_map(|value| {
                     if tag.tag_type() == TagType::Ape {
-                        value.split('\0').map(str::to_owned).collect::<Vec<_>>()
+                        // APE stores a zero position when only the total is known.
+                        value
+                            .split('\0')
+                            .filter(|part| {
+                                *part != "0"
+                                    || !matches!(
+                                        key,
+                                        ItemKey::TrackNumber
+                                            | ItemKey::DiscNumber
+                                            | ItemKey::MovementNumber
+                                    )
+                            })
+                            .map(str::to_owned)
+                            .collect::<Vec<_>>()
                     } else {
                         vec![value.to_owned()]
                     }
@@ -2155,9 +2185,6 @@ mod tests {
             if name == "aac.m4a" {
                 tags.performers.clear();
             }
-            if name == "wavpack.wv" {
-                tags.movement_total = None;
-            }
             let mut file = std::fs::OpenOptions::new()
                 .read(true)
                 .write(true)
@@ -2194,6 +2221,41 @@ mod tests {
             assert_eq!(item.extended.external_ids.len(), 7);
             let projected = crate::write::canonical_tags(&item)?;
             assert_eq!(projected, tags, "{name} lost supported projection values");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ape_movement_totals_survive_repeated_writes() -> Result<()> {
+        for name in ["wavpack.wv", "monkey.ape", "musepack.mpc"] {
+            let temporary = tempfile::tempdir()?;
+            let path = temporary.path().join(name);
+            std::fs::copy(
+                Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("tests/fixtures/formats")
+                    .join(name),
+                &path,
+            )?;
+            let before = add_golden_noncanonical_metadata(&path)?;
+            let mut tags = canonical_test_tags()?;
+            let profile = TagProfile::ArchivalNativeRich;
+            for number in [Some(1), None, Some(2)] {
+                tags.movement_number = number;
+                let mut file = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&path)?;
+                rewrite_tags(&mut file, &path, &tags, profile)?;
+                let after = read_tag_snapshot(&path)?;
+                assert_eq!(after.unprojected_digest(), before.unprojected_digest());
+                assert_eq!(after.picture_digest(), before.picture_digest());
+                validate_materialized_snapshot(&after, &tags, profile)?;
+                assert_eq!(
+                    crate::write::canonical_tags(&read_tags(&path)?)?,
+                    tags,
+                    "{name}"
+                );
+            }
         }
         Ok(())
     }

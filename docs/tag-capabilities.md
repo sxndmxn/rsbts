@@ -36,8 +36,9 @@ WAVE/BWF and AIFF also recognize their native text dialects and use ID3v2 for ta
 
 The rich FLAC workflow preserves repeated credits, release facts, classical fields,
 typed MusicBrainz identifiers, calendar dates, totals, and ReplayGain text.
-The WavPack/APEv2 fixture covers these fields without a movement total.
-Its existing movement-total mapping produces duplicate movement-number values, which the reader rejects.
+The WavPack, Monkey's Audio, and Musepack fixtures verify repeated APEv2 writes.
+The writer stores the movement number and total as one pair.
+A zero number in this pair indicates an unknown movement number.
 The rich MP4 AAC fixture excludes performers because the native mapping cannot represent them.
 Existing ID3 projection rejects performers, generic MusicBrainz recording-ID items, and `WORK` frames.
 The basic ID3 fixture tests still pass.

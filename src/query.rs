@@ -527,6 +527,11 @@ impl SortField {
 }
 
 fn parse_operation(field: &QueryField, value: &str) -> Result<FieldOperation> {
+    if matches!(value, ":" | "~") {
+        return Err(Error::Query(
+            "A pattern must contain at least one character.".into(),
+        ));
+    }
     if let Some(exact) = value.strip_prefix("=~") {
         validate_numeric_query(field, exact)?;
         return Ok(FieldOperation::ExactIgnoreCase(exact.to_string()));

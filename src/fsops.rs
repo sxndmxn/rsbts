@@ -2,6 +2,7 @@
 
 use std::path::{Component, Path, PathBuf};
 
+#[cfg(any(target_os = "linux", target_os = "android"))]
 use crate::failpoints;
 use crate::{Error, Result};
 
@@ -163,6 +164,10 @@ impl ReadRoot {
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
+#[expect(
+    clippy::unused_self,
+    reason = "The unsupported platform must use the Linux method signatures."
+)]
 impl AnchoredRoot {
     pub fn open(_path: &Path) -> Result<Self> {
         Err(Error::Root(
@@ -189,11 +194,6 @@ impl AnchoredRoot {
     where
         F: FnOnce(&std::fs::Metadata) -> Result<()>,
     {
-        unreachable!("an unsupported anchored root cannot be constructed")
-    }
-
-    #[cfg(test)]
-    pub fn write_new(&self, _destination: &Path, _bytes: &[u8]) -> Result<()> {
         unreachable!("an unsupported anchored root cannot be constructed")
     }
 

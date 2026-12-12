@@ -168,6 +168,7 @@ rsbts purge --dry-run --older-than-days 30
 ```
 
 `update` replaces the catalog's native tag snapshot and preserves unrelated custom fields.
+`update` checks that each tag snapshot still refers to the same item and path.
 Absent native fields clear stale native values.
 `update` does not adopt new external identifiers from tags.
 Changes to identity fields can clear associated catalog identifiers.
@@ -179,6 +180,9 @@ Use `--yes` to approve without a prompt, or `--dry-run` to preview only.
 The preview also shows stored track or release identifiers that the change clears.
 `modify` changes only fields that differ from the stored value.
 Identifiers that depend on an unchanged field stay stored.
+Enter a year from 1 to 9999 or clear the year.
+Track and disc numbers must be positive and must not exceed their stored totals.
+The preview checks these limits before confirmation.
 
 Filters support literal substrings `field:value`, exact values `field:=value`,
 case-insensitive exact values `field:=~value`,
@@ -213,7 +217,9 @@ Numeric fields use equality unless the query supplies a range or an explicit mat
 For example, `track:1` does not match track 11.
 `singleton:true` and `singleton:false` select tracks by album membership status.
 
-For `rm`, `modify`, `write`, and `move`, an explicit query must contain a filter.
+For `rm`, `modify`, `update`, `verify`, `write`, and `move`, an explicit query must contain a filter.
+Regular expressions and glob patterns cannot be empty.
+Omit the query for `update` or `verify` to select all items.
 Sort terms alone fail before database open or recovery. Use `--all` to select
 every item for `write` or `move`.
 
@@ -327,8 +333,11 @@ rsbts plan events PLAN_ID
 rsbts plan cancel PLAN_ID
 ```
 
-Each `fixity run` invocation handles one bounded page. Repeat until `complete`
-is true; interruption resumes from the durable cursor. Persistent schedules and
+Each `fixity run` invocation processes one page.
+The final page sets `complete` to true even when the page is full.
+An interrupted run continues from the saved cursor.
+If the managed asset count changes, create a new plan.
+Persistent schedules and
 auditable history are available through `fixity schedule`, `fixity due`,
 `fixity schedules`, `fixity enable`, and `fixity history`.
 Invalid schedule intervals fail before database open. Invalid stored intervals
@@ -375,6 +384,7 @@ rsbts move --dry-run 'album:=Paranoid'
 rsbts move --yes 'album:=Paranoid'
 ```
 
+`write` and `move` reject a file if its catalog path or metadata changed after the preview.
 Explicit tag writes retain the prior file as a verified original. Managed-file
 moves update the root-relative asset identity and both digests in the same
 catalog transaction; recovery never deletes a source whose identity changed.
