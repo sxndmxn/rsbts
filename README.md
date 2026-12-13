@@ -154,6 +154,13 @@ add `discogs` to `providers.enabled` and supply `RSBTS_DISCOGS_TOKEN`. Direct,
 provider-qualified IDs route only to their owning provider. Partial provider
 results are disclosed and cannot satisfy unattended acceptance gates.
 
+Only requests to `https://api.discogs.com` use the Discogs token.
+The authenticated client rejects redirects.
+A separate client requests images without credentials from `i.discogs.com`, `img.discogs.com`, or `api-img.discogs.com`.
+MusicBrainz artwork requests use `coverartarchive.org`, `archive.org`, or a subdomain of `archive.org`.
+Both providers check each artwork address and allow up to five redirects.
+Each address must use HTTPS on port 443 without embedded credentials.
+
 ## Query and machine output
 
 ```bash

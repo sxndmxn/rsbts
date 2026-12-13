@@ -11,8 +11,8 @@ use tokio::sync::Mutex;
 
 use crate::config::DiscogsConfig;
 use crate::provider::{
-    MetadataProvider, ProviderEntityId, ProviderEntityKind, ProviderTrack, ReleaseCandidate,
-    ReleaseQuery, SearchPage, TrackCandidate, TrackQuery,
+    artwork_redirects, trusted_https, MetadataProvider, ProviderEntityId, ProviderEntityKind,
+    ProviderTrack, ReleaseCandidate, ReleaseQuery, SearchPage, TrackCandidate, TrackQuery,
 };
 use crate::{Error, Result};
 
@@ -22,10 +22,18 @@ const MAX_IMAGE_BYTES: usize = 20 * 1024 * 1024;
 
 pub struct DiscogsProvider {
     http: reqwest::Client,
-    token: String,
+    images: reqwest::Client,
+    authorization: reqwest::header::HeaderValue,
     next_request: Mutex<Instant>,
     request_interval: Duration,
     max_retries: u32,
+}
+
+fn image_host(host: &str) -> bool {
+    matches!(
+        host,
+        "i.discogs.com" | "img.discogs.com" | "api-img.discogs.com"
+    )
 }
 
 #[derive(Debug, Deserialize)]
@@ -74,19 +82,27 @@ struct ReleaseImage {
 }
 
 impl DiscogsProvider {
-    pub fn new(config: &DiscogsConfig, token: String) -> Result<Self> {
+    pub fn new(config: &DiscogsConfig, mut token: String) -> Result<Self> {
         config.validate()?;
         if token.trim().is_empty() {
             return Err(Error::Config("RSBTS_DISCOGS_TOKEN cannot be empty".into()));
         }
-        let http = reqwest::Client::builder()
-            .user_agent(&config.user_agent)
-            .timeout(Duration::from_secs(30))
-            .build()
-            .map_err(|error| Error::Provider(format!("cannot create HTTP client: {error}")))?;
+        token.insert_str(0, "Discogs token=");
+        let mut authorization = reqwest::header::HeaderValue::try_from(token)
+            .map_err(|_error| Error::Config("invalid Discogs token".into()))?;
+        authorization.set_sensitive(true);
+        let client = |redirect| {
+            reqwest::Client::builder()
+                .user_agent(&config.user_agent)
+                .timeout(Duration::from_secs(30))
+                .redirect(redirect)
+                .build()
+                .map_err(|error| Error::Provider(format!("cannot create HTTP client: {error}")))
+        };
         Ok(Self {
-            http,
-            token,
+            http: client(reqwest::redirect::Policy::none())?,
+            images: client(artwork_redirects(image_host))?,
+            authorization,
             next_request: Mutex::new(Instant::now()),
             request_interval: Duration::try_from_secs_f64(config.rate_limit_seconds)
                 .map_err(|error| Error::Config(format!("invalid Discogs rate limit: {error}")))?,
@@ -106,16 +122,39 @@ impl DiscogsProvider {
     }
 
     async fn get_with_retry(&self, url: &str) -> Result<Response> {
+        self.send_with_retry(self.api_request(url)?).await
+    }
+
+    fn api_request(&self, url: &str) -> Result<reqwest::RequestBuilder> {
+        let url = reqwest::Url::parse(url)
+            .map_err(|_error| Error::Provider("invalid Discogs API URL".into()))?;
+        if !trusted_https(&url, |host| host == "api.discogs.com") {
+            return Err(Error::Provider("refusing untrusted Discogs API URL".into()));
+        }
+        Ok(self
+            .http
+            .get(url)
+            .header(reqwest::header::AUTHORIZATION, self.authorization.clone()))
+    }
+
+    fn image_request(&self, url: &str) -> Result<reqwest::RequestBuilder> {
+        let url = reqwest::Url::parse(url)
+            .map_err(|_error| Error::Provider("invalid Discogs image URL".into()))?;
+        if !trusted_https(&url, image_host) {
+            return Err(Error::Provider(
+                "refusing untrusted Discogs image URL".into(),
+            ));
+        }
+        Ok(self.images.get(url))
+    }
+
+    async fn send_with_retry(&self, request: reqwest::RequestBuilder) -> Result<Response> {
         let mut attempt = 0;
         loop {
             self.reserve_request_slot().await;
-            let response = self
-                .http
-                .get(url)
-                .header(
-                    reqwest::header::AUTHORIZATION,
-                    format!("Discogs token={}", self.token),
-                )
+            let response = request
+                .try_clone()
+                .ok_or_else(|| Error::Provider("cannot repeat Discogs request".into()))?
                 .send()
                 .await;
             match response {
@@ -262,7 +301,9 @@ impl MetadataProvider for DiscogsProvider {
         else {
             return Ok(None);
         };
-        let mut response = self.get_with_retry(&image.uri).await?;
+        let mut response = self
+            .send_with_retry(self.image_request(&image.uri)?)
+            .await?;
         ensure_success(&response, "Discogs cover-art lookup")?;
         let mut bytes = Vec::new();
         while let Some(chunk) = response
@@ -405,7 +446,74 @@ async fn decode_json_limited<T: DeserializeOwned>(
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_duration, parse_position};
+    use super::*;
+
+    #[tokio::test]
+    async fn provider_origin_blocks_credentials_before_the_first_request() -> Result<()> {
+        use tokio::io::{AsyncBufReadExt as _, BufReader};
+        let provider = DiscogsProvider::new(&DiscogsConfig::default(), "dummy-secret".into())?;
+        let untrusted = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}/image", untrusted.local_addr()?);
+        let capture = async {
+            let (stream, _) = untrusted.accept().await?;
+            let mut lines = BufReader::new(stream).lines();
+            while let Some(line) = lines.next_line().await? {
+                assert!(
+                    !line.contains("dummy-secret"),
+                    "sent Discogs credentials to an untrusted image server"
+                );
+                if line.is_empty() {
+                    break;
+                }
+            }
+            Err(Error::Provider("connected to an untrusted origin".into()))
+        };
+        tokio::select! {
+            result = provider.get_with_retry(&url) => assert!(result.is_err()),
+            result = capture => return result,
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn provider_origin_blocks_discogs_redirects() -> Result<()> {
+        let provider = DiscogsProvider::new(&DiscogsConfig::default(), "dummy-secret".into())?;
+        crate::provider::check_provider_redirect(&provider.http).await?;
+        crate::provider::check_provider_redirect(&provider.images).await
+    }
+
+    #[test]
+    fn provider_origin_keeps_authorization_off_image_requests(
+    ) -> std::result::Result<(), Box<dyn std::error::Error>> {
+        use reqwest::header::AUTHORIZATION;
+
+        let provider = DiscogsProvider::new(&DiscogsConfig::default(), "dummy-secret".into())?;
+        let api = provider
+            .api_request("https://api.discogs.com/releases/1")?
+            .build()?;
+        assert_eq!(api.headers()[AUTHORIZATION], "Discogs token=dummy-secret");
+        assert!(api.headers()[AUTHORIZATION].is_sensitive());
+        let image = provider
+            .image_request("https://i.discogs.com/cover.jpg")?
+            .build()?;
+        assert!(
+            !image.headers().contains_key(AUTHORIZATION),
+            "image request carries credentials"
+        );
+        for url in [
+            "https://api.discogs.com.example.org/",
+            "https://i.discogs.com.example.org/",
+            "https://user:pass@i.discogs.com/",
+            "https://api.discogs.com:444/",
+            "https://i.discogs.com:444/",
+            "http://api.discogs.com/",
+            "http://i.discogs.com/",
+        ] {
+            assert!(provider.api_request(url).is_err(), "{url}");
+            assert!(provider.image_request(url).is_err(), "{url}");
+        }
+        Ok(())
+    }
 
     #[test]
     fn parses_discogs_positions_and_durations() {
