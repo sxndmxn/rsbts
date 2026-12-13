@@ -70,6 +70,254 @@ fn minimal_wav() -> Vec<u8> {
     bytes
 }
 
+#[cfg(any(target_os = "linux", target_os = "android"))]
+mod retained_files {
+    use super::*;
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    fn rescan(extension: &str, direct: bool) -> TestResult {
+        let temporary = tempfile::tempdir()?;
+        let directory = temporary.path().canonicalize()?;
+        let config = directory.join("config.toml");
+        let database = directory.join("library.db");
+        let music = directory.join("music");
+        let source = directory.join("track.flac");
+        std::fs::write(
+            &config,
+            "[library]\ndirectory = 'music'\ndatabase = 'library.db'\n",
+        )?;
+        let bytes = include_bytes!("fixtures/formats/flac.flac");
+        std::fs::write(&source, bytes)?;
+        assert_success(&run(
+            &config,
+            &[
+                "import",
+                "--existing-tags",
+                "--move",
+                "--yes",
+                source.to_str().ok_or("invalid source")?,
+            ],
+        )?);
+        assert!(!source.exists());
+        if extension == "delete" {
+            assert_success(&run(&config, &["rm", "--delete", "--yes", "id:1"])?);
+        } else {
+            assert_success(&run(&config, &["modify", "--yes", "id:1", "title=Edited"])?);
+            assert_success(&run(&config, &["write", "--yes", "--all"])?);
+        }
+        let retained: String = Connection::open(&database)?.query_row(
+            "SELECT staged_path FROM operation_files WHERE state = 'quarantined'",
+            [],
+            |row| row.get(0),
+        )?;
+        assert!(retained.ends_with(extension));
+        assert_eq!(std::fs::read(&retained)?, bytes);
+        let hidden = music.join(".personal.flac");
+        std::fs::write(&hidden, bytes)?;
+        let input = if direct {
+            &retained
+        } else {
+            music.to_str().ok_or("invalid library")?
+        };
+        for mode in ["--dry-run", "--yes"] {
+            let args = [
+                "--output",
+                "json",
+                "import",
+                "--existing-tags",
+                "--in-place",
+                mode,
+                input,
+            ];
+            let output = if mode == "--dry-run" {
+                run_preserving_database(&config, &database, &args)?
+            } else {
+                run(&config, &args)?
+            };
+            let result: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+            let albums = result["plan"]["albums"].as_array().ok_or("no albums")?;
+            let paths = albums
+                .iter()
+                .flat_map(|album| album["items"].as_array().into_iter().flatten())
+                .filter_map(|item| item["path"].as_str())
+                .collect::<Vec<_>>();
+            assert!(
+                !paths.contains(&retained.as_str()),
+                "import selected {retained}"
+            );
+            if direct {
+                assert_eq!(output.status.code(), Some(2));
+                assert_eq!(result["plan"]["scan_issues"][0]["path"], retained);
+            } else {
+                assert!(paths.contains(&hidden.to_str().ok_or("invalid hidden file")?));
+            }
+        }
+        let owners: i64 = Connection::open(&database)?.query_row(
+            "SELECT count(*) FROM assets WHERE managed = 1 AND absolute_path = ?1",
+            [&retained],
+            |row| row.get(0),
+        )?;
+        assert_eq!(owners, 0);
+        assert_eq!(std::fs::read(&retained)?, bytes);
+        assert_success(&run(
+            &config,
+            &["purge", "--older-than-days", "0", "--yes"],
+        )?);
+        assert!(!Path::new(&retained).exists());
+        assert_eq!(std::fs::read(hidden)?, bytes);
+        assert_success(&run(&config, &["audit"])?);
+        Ok(())
+    }
+
+    #[test]
+    fn directory_excludes_deletion() -> TestResult {
+        rescan("delete", false)
+    }
+
+    #[test]
+    fn direct_path_rejects_deletion() -> TestResult {
+        rescan("delete", true)
+    }
+
+    #[test]
+    fn directory_excludes_tag_original() -> TestResult {
+        rescan("tag-original", false)
+    }
+
+    #[test]
+    fn direct_path_rejects_tag_original() -> TestResult {
+        rescan("tag-original", true)
+    }
+
+    #[test]
+    fn pending_purge_keeps_staged_music_out_of_import_and_reports_its_owner() -> TestResult {
+        let temporary = tempfile::tempdir()?;
+        let (config, _) = file_command_fixture(temporary.path())?;
+        let database = temporary.path().join("library.db");
+        assert_success(&run(&config, &["rm", "--delete", "--yes", "id:1"])?);
+        let conn = Connection::open(&database)?;
+        let retained: String = conn.query_row(
+            "SELECT staged_path FROM operation_files WHERE state = 'quarantined'",
+            [],
+            |row| row.get(0),
+        )?;
+        let staged = temporary.path().join("pending.wav");
+        std::fs::rename(&retained, &staged)?;
+        let staged = staged.to_str().ok_or("invalid stage")?;
+        let operation = uuid::Uuid::new_v4().to_string();
+        conn.execute(
+            "INSERT INTO operation_journal (id, kind, state, created_at, updated_at)
+             VALUES (?1, 'purge-delete', 'db-committed', datetime('now'), datetime('now'))",
+            [&operation],
+        )?;
+        conn.execute(
+            "INSERT INTO operation_files (operation_id, ordinal, source_path, staged_path,
+             destination_path, source_identity, owned_identity, content_hash, sha256, role, state)
+             SELECT ?1, 0, staged_path, ?2, staged_path, owned_identity, owned_identity,
+                    content_hash, sha256, 'purge-retained-file', 'quarantined'
+             FROM operation_files WHERE state = 'quarantined'",
+            [operation.as_str(), staged],
+        )?;
+        drop(conn);
+        let preview = run_preserving_database(
+            &config,
+            &database,
+            &[
+                "--output",
+                "json",
+                "import",
+                "--existing-tags",
+                "--in-place",
+                "--dry-run",
+                staged,
+            ],
+        )?;
+        assert_eq!(preview.status.code(), Some(2));
+        let plan: serde_json::Value = serde_json::from_slice(&preview.stdout)?;
+        assert_eq!(plan["plan"]["albums"], serde_json::json!([]));
+        Connection::open(&database)?.execute(
+            "UPDATE assets SET managed = 1, absolute_path = ?1, entry_identity = NULL",
+            [staged],
+        )?;
+        for _ in 0..2 {
+            let output =
+                run_preserving_database(&config, &database, &["--output", "json", "audit"])?;
+            assert_eq!(output.status.code(), Some(2));
+            let report: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+            assert_eq!(
+                report["issues"][0]["issue"],
+                "retained-file-ownership-conflict"
+            );
+            assert_eq!(report["issues"][0]["path"], staged);
+            assert_eq!(report["issues"][0]["operation_id"], operation);
+            assert_eq!(std::fs::read(staged)?, minimal_wav());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn existing_conflict_is_reported_without_changing_the_collection() -> TestResult {
+        let temporary = tempfile::tempdir()?;
+        let (config, _) = file_command_fixture(temporary.path())?;
+        let database = temporary.path().join("library.db");
+        assert_success(&run(&config, &["rm", "--delete", "--yes", "id:1"])?);
+        let conn = Connection::open(&database)?;
+        let (operation, path, asset): (String, String, String) = conn.query_row(
+            "SELECT operation_id, staged_path, asset_id FROM operation_files WHERE state = 'quarantined'",
+            [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+        conn.execute(
+            "UPDATE assets SET managed = 1, absolute_path = ?1 WHERE id = ?2",
+            [&path, &asset],
+        )?;
+        drop(conn);
+        for format in ["json", "jsonl", "text"] {
+            let audit =
+                run_preserving_database(&config, &database, &["--output", format, "audit"])?;
+            assert_eq!(audit.status.code(), Some(2));
+            let text = std::str::from_utf8(&audit.stdout)?;
+            if format == "text" {
+                for field in [
+                    "Retained file ownership conflict",
+                    &asset,
+                    &operation,
+                    &path,
+                ] {
+                    assert!(text.contains(field), "{text}");
+                }
+            } else {
+                let issues = if format == "json" {
+                    serde_json::from_str::<serde_json::Value>(text)?["issues"].clone()
+                } else {
+                    serde_json::Value::Array(
+                        text.lines()
+                            .map(serde_json::from_str)
+                            .collect::<Result<_, _>>()?,
+                    )
+                };
+                let expected = serde_json::json!({"issue":"retained-file-ownership-conflict",
+                    "path": path, "asset_id": asset, "operation_id": operation});
+                assert!(
+                    issues
+                        .as_array()
+                        .is_some_and(|list| list.contains(&expected)),
+                    "{issues}"
+                );
+            }
+        }
+        for mode in ["--dry-run", "--yes"] {
+            let result = run_preserving_database(
+                &config,
+                &database,
+                &["purge", "--older-than-days", "0", mode],
+            )?;
+            assert_eq!(result.status.code(), Some(1));
+            assert_eq!(std::fs::read(&path)?, minimal_wav());
+        }
+        Ok(())
+    }
+}
+
 fn parse_json_document(output: &Output) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
     assert_success(output);
     Ok(serde_json::from_slice(&output.stdout)?)

@@ -25,6 +25,8 @@ use crate::{
 
 const METADATA_BATCH_SIZE: usize = 256;
 
+mod ownership;
+
 #[cfg(test)]
 thread_local! {
     static REGEXP_COMPILATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -91,6 +93,11 @@ pub enum AuditIssue {
     MissingAssetRecord {
         item_id: i64,
         path: PathBuf,
+    },
+    RetainedFileOwnershipConflict {
+        path: PathBuf,
+        asset_id: String,
+        operation_id: String,
     },
     UnverifiedAsset {
         asset_id: String,
@@ -286,7 +293,7 @@ impl OperationKind {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub(crate) struct JournalFile {
     pub source: PathBuf,
     pub staged: PathBuf,
@@ -319,10 +326,12 @@ struct PendingOperation {
     files: Vec<JournalFile>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub(crate) struct RetainedJournalFile {
     pub operation_id: String,
     pub ordinal: usize,
+    pub root_id: Option<String>,
+    pub asset_id: Option<String>,
     pub file: JournalFile,
 }
 
@@ -462,6 +471,7 @@ impl Library {
             ));
         }
         let mut issues = AuditIssues::default();
+        self.audit_retained_ownership(&mut issues)?;
         let mut stmt = self
             .conn
             .prepare("SELECT id, path, file_size, added, mtime FROM items ORDER BY id")?;
@@ -752,7 +762,12 @@ impl Library {
         let operations = self.pending_operations()?;
         let mut report = RecoveryReport::default();
         for operation in operations {
-            match recover_operation(&operation) {
+            let result = if operation.kind == OperationKind::PurgeDelete {
+                self.recover_purge(&operation)
+            } else {
+                recover_operation(&operation)
+            };
+            match result {
                 Ok(()) => {
                     self.finish_recovered_operation(&operation)?;
                     report.recovered_operations.push(operation.id);
@@ -1553,11 +1568,19 @@ impl Library {
         &self,
         completed_before: Timestamp,
     ) -> Result<Vec<RetainedJournalFile>> {
+        self.retained_selection(completed_before, None)
+    }
+
+    pub(crate) fn retained_selection(
+        &self,
+        completed_before: Timestamp,
+        current_purge: Option<&str>,
+    ) -> Result<Vec<RetainedJournalFile>> {
         const MAXIMUM: usize = 9_999;
         let mut statement = self.conn.prepare(
             "SELECT oj.id, of.ordinal, of.source_path, of.staged_path,
                     of.destination_path, of.content_hash, of.sha256, of.source_identity,
-                    of.owned_identity, of.role, of.state
+                    of.owned_identity, of.role, of.state, of.root_id, of.asset_id
              FROM operation_journal oj
              JOIN operation_files of ON of.operation_id = oj.id
              WHERE oj.state = 'complete' AND of.state = 'quarantined'
@@ -1570,17 +1593,24 @@ impl Library {
                    JOIN operation_files purge_file ON purge_file.operation_id = purge.id
                    WHERE purge.kind = 'purge-delete'
                      AND purge.state != 'complete'
+                     AND purge.id IS NOT ?3
                )
                AND oj.completed_at <= ?1
              ORDER BY oj.completed_at, oj.id, of.ordinal LIMIT ?2",
         )?;
         let files = statement
             .query_map(
-                params![crate::format_timestamp(completed_before), MAXIMUM + 1],
+                params![
+                    crate::format_timestamp(completed_before),
+                    MAXIMUM + 1,
+                    current_purge
+                ],
                 |row| {
                     Ok(RetainedJournalFile {
                         operation_id: row.get(0)?,
                         ordinal: row.get(1)?,
+                        root_id: row.get(11)?,
+                        asset_id: row.get(12)?,
                         file: JournalFile {
                             source: PathBuf::from(row.get::<_, String>(2)?),
                             staged: PathBuf::from(row.get::<_, String>(3)?),
@@ -2233,11 +2263,25 @@ impl Library {
         let committed = matches!(operation.state.as_str(), "db-committed" | "cleanup-pending");
         let now = crate::format_timestamp(Timestamp::now());
         let transaction = self.conn.unchecked_transaction()?;
+        if !committed
+            && matches!(
+                operation.kind,
+                OperationKind::TagWrite | OperationKind::RemoveDelete | OperationKind::ArtworkWrite
+            )
+        {
+            transaction.execute(
+                "UPDATE operation_files SET state = 'restored'
+                 WHERE operation_id = ?1 AND state = 'quarantined'",
+                [&operation.id],
+            )?;
+        }
         if operation.kind == OperationKind::PurgeDelete && committed {
             for file in &operation.files {
                 transaction.execute(
                     "UPDATE operation_files SET state = 'purged'
-                     WHERE staged_path = ?1 AND operation_id != ?2 AND state = 'quarantined'",
+                     WHERE staged_path = ?1 AND operation_id != ?2 AND state = 'quarantined'
+                       AND operation_id IN (SELECT id FROM operation_journal WHERE state = 'complete'
+                         AND (kind = 'remove-delete' OR (kind = 'tag-write' AND operation_files.role = 'tag-original')))",
                     params![path_to_storage(&file.source)?, operation.id],
                 )?;
             }
@@ -4381,7 +4425,11 @@ fn anchored_entry_exists(root: &AnchoredRoot, path: &Path) -> Result<bool> {
     }
 }
 
-fn verify_owned_anchored(root: &AnchoredRoot, path: &Path, file: &JournalFile) -> Result<()> {
+pub(crate) fn verify_owned_anchored(
+    root: &AnchoredRoot,
+    path: &Path,
+    file: &JournalFile,
+) -> Result<()> {
     let expected_identity = file.owned_identity.as_deref().ok_or_else(|| {
         Error::Recovery(format!(
             "journal has no owned-file identity for {}; preserving it",

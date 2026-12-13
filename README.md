@@ -286,11 +286,35 @@ for command-line syntax errors.
 - Mutating selections are bounded to 9,999 rows. Lists, histories, schedules,
   fixity work, and results use explicit limits or keyset pages.
 
-Purge checks file identity after acquisition and again before deletion.
-Changed files remain available for recovery review.
-Recovery keeps one parent directory handle while it acquires, checks, and
-deletes a retained file. Missing retained files receive completed cleanup
-records. Files restored during rollback remain eligible for a later purge.
+### Retained files and ownership conflicts
+
+The operation journal records files that rsbts keeps for recovery.
+These include removed files (`.delete`) and originals from tag changes (`.tag-original`).
+Directory scans skip these files and temporary operation files.
+A direct import reports a scan issue and returns status 2.
+You can still import ordinary hidden music files.
+
+Purge approval records each journal entry, path, file identity, and checksum.
+Preview, approval, execution, and recovery check for active owners.
+One conflict or uncertain claim blocks the entire selection.
+Purge checks file identity after it moves each file and again before deletion.
+Recovery uses one parent directory handle to acquire, check, and delete each file.
+Purge records missing files as already missing.
+Files that purge restores during rollback remain eligible for a later purge.
+
+If a retained file has an active owner, follow these steps.
+
+1. Stop imports and purge operations.
+2. Keep a consistent backup of the database, the music files, and all hidden files together.
+3. Run `rsbts audit` with the configuration for that collection.
+4. Record the path, asset ID, and operation ID for each conflict.
+5. Compare the catalog and journal records with the files and checksums in your backup.
+6. Keep all copies until you can confirm which file the catalog must use.
+7. After manual reconciliation, repeat the audit and review `rsbts purge --dry-run` before any permanent deletion.
+
+Quick audit reports conflicts before automatic recovery and leaves the conflicting files and records unchanged.
+JSON and JSON Lines use the issue name `retained-file-ownership-conflict`.
+The check covers the current catalog. A different catalog can also reference the same files.
 
 Successful recovery updates the journal and linked active plan in one transaction.
 Committed work completes the plan. Rolled-back work fails the plan.
@@ -319,7 +343,7 @@ Unverified or replaced files require review and explicit verification before a m
 Tag write previews check the file against the catalog.
 Artwork input files have a 32 MiB limit.
 
-Tag, artwork, path, ancillary, removal, manifest, and restore execution must
+Tag, artwork, path, ancillary, removal, purge, manifest, and restore execution must
 match the saved approved plan.
 Changes to the reviewed plan require a new preview and approval.
 Previously saved plans with incomplete approval evidence also require a new

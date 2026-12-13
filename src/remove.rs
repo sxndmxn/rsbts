@@ -158,8 +158,10 @@ impl PurgePlan {
 
     pub fn build(library: &Library, older_than_days: u64) -> Result<Self> {
         let completed_before = Self::retention_cutoff(older_than_days)?;
+        let files = library.retained_removals_before(completed_before)?;
+        library.require_unowned_retained(&files)?;
         Ok(Self {
-            files: library.retained_removals_before(completed_before)?,
+            files,
             completed_before,
             plan_id: None,
         })
@@ -170,20 +172,79 @@ impl PurgePlan {
         if self.plan_id.is_some() {
             return Err(Error::Operation("purge plan is already approved".into()));
         }
-        let request = serde_json::json!({
-            "completed_before": self.completed_before,
-        });
-        let preview = serde_json::json!({
-            "quarantined_files": self.files.len(),
-            "permanent": true,
-            "journaled": true,
-        });
+        self.revalidate(library)?;
+        let request = self.approval_request();
+        let preview = self.approval_preview()?;
         let total = u64::try_from(self.files.len())
             .map_err(|error| Error::Operation(format!("purge plan is too large: {error}")))?;
         let id = library.create_durable_plan(PlanKind::Purge, &request, &preview, Some(total))?;
         library.approve_durable_plan(&id)?;
         self.plan_id = Some(id);
         Ok(self)
+    }
+
+    fn revalidate(&self, library: &Library) -> Result<()> {
+        if self.files != library.retained_removals_before(self.completed_before)? {
+            return Err(Error::Operation(
+                "retained files changed. Preview purge again".into(),
+            ));
+        }
+        library.require_unowned_retained(&self.files)
+    }
+
+    fn approval_request(&self) -> serde_json::Value {
+        serde_json::json!({"completed_before": self.completed_before})
+    }
+
+    pub(crate) fn check_cleanup(
+        library: &Library,
+        id: &PlanId,
+        operation: &str,
+        journal: &[JournalFile],
+    ) -> Result<()> {
+        let saved = library.durable_plan(id)?;
+        let completed_before = serde_json::from_value(saved.request()["completed_before"].clone())?;
+        let plan = Self {
+            files: library.retained_selection(completed_before, Some(operation))?,
+            completed_before,
+            plan_id: Some(id.clone()),
+        };
+        if saved.kind() != "purge"
+            || saved.state() != PlanState::Running
+            || saved.preview() != &plan.approval_preview()?
+            || plan.len() != journal.len()
+        {
+            return Err(Error::Recovery(
+                "purge approval changed. Preserve all files for review".into(),
+            ));
+        }
+        for (entry, staged) in plan.files.iter().zip(journal) {
+            let original = &entry.file;
+            let retained_path = &original.staged;
+            if *retained_path != staged.source
+                || *retained_path != staged.destination
+                || original.owned_identity != staged.owned_identity
+                || original.owned_identity != staged.source_identity
+                || original.content_hash != staged.content_hash
+                || original.sha256 != staged.sha256
+                || (original.role == "symlink") != (staged.role == "symlink")
+            {
+                return Err(Error::Recovery(
+                    "purge journal differs from the approved selection".into(),
+                ));
+            }
+            library.require_retained_root_mutation(entry)?;
+        }
+        Ok(())
+    }
+
+    fn approval_preview(&self) -> Result<serde_json::Value> {
+        Ok(serde_json::json!({
+            "quarantined_files": self.files.len(),
+            "files": serde_json::to_value(&self.files)?,
+            "permanent": true,
+            "journaled": true,
+        }))
     }
 
     #[must_use]
@@ -220,11 +281,20 @@ impl<'a> PurgeExecutor<'a> {
         let plan_id = plan.plan_id.as_ref().ok_or_else(|| {
             Error::Operation("purge plan requires explicit durable approval".into())
         })?;
+        self.library.require_reviewed_plan(
+            plan_id,
+            PlanKind::Purge,
+            &plan.approval_request(),
+            &plan.approval_preview()?,
+        )?;
         for entry in &plan.files {
             self.library.require_retained_root_mutation(entry)?;
         }
         self.library.start_durable_plan(plan_id)?;
-        let journal = match prepare_purge_files(plan) {
+        let journal = match plan
+            .revalidate(self.library)
+            .and_then(|()| prepare_purge_files(plan))
+        {
             Ok(journal) => journal,
             Err(error) => {
                 return Err(self.finish_failed_plan(plan_id, error));
@@ -318,6 +388,7 @@ impl<'a> PurgeExecutor<'a> {
     ) -> Result<()> {
         self.library
             .set_operation_state(operation, "quarantining", None)?;
+        self.library.require_unowned_purge(operation, files)?;
         for (ordinal, file) in files.iter().enumerate() {
             if file.state == "already-missing" {
                 self.library
@@ -330,13 +401,19 @@ impl<'a> PurgeExecutor<'a> {
                 .ok_or_else(|| Error::Recovery("purge source has no anchored parent".into()))?;
             let root = AnchoredRoot::open(parent)?;
             root.rename_noreplace(&file.source, &file.staged)?;
-            validate_journal_path_anchored(&root, &file.staged, file)?;
+            crate::db::verify_owned_anchored(&root, &file.staged, file)?;
             self.library
                 .set_file_state(operation, ordinal, "quarantined")?;
         }
         self.library
             .set_operation_state(operation, "db-committed", None)?;
-        for (ordinal, file) in files.iter().enumerate() {
+        let transaction = rusqlite::Transaction::new_unchecked(
+            &self.library.conn,
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
+        self.library
+            .require_purge_cleanup(operation, Some(plan_id.as_str()), files)?;
+        for file in files {
             if file.state == "already-missing" {
                 continue;
             }
@@ -344,11 +421,14 @@ impl<'a> PurgeExecutor<'a> {
                 Error::Recovery("purge staging path has no anchored parent".into())
             })?;
             let root = AnchoredRoot::open(parent)?;
-            validate_journal_path_anchored(&root, &file.staged, file)?;
+            crate::db::verify_owned_anchored(&root, &file.staged, file)?;
             root.remove_file(&file.staged)?;
-            self.library.set_file_state(operation, ordinal, "purged")?;
         }
-        let transaction = self.library.conn.unchecked_transaction()?;
+        transaction.execute(
+            "UPDATE operation_files SET state = 'purged'
+             WHERE operation_id = ?1 AND state = 'quarantined'",
+            [operation],
+        )?;
         for (source_operation, source_ordinal) in sources {
             transaction.execute(
                 "UPDATE operation_files SET state = 'purged'
@@ -1381,6 +1461,176 @@ mod tests {
         assert!(RemovalPlan::build(&library, &Query::all(), true).is_err());
         assert_eq!(std::fs::read(path)?, b"audio");
         assert_eq!(std::fs::read(original)?, b"audio");
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn retained_pair(directory: &Path) -> Result<(Library, PurgePlan)> {
+        let path = directory.join("track.flac");
+        std::fs::write(&path, b"audio")?;
+        let mut library = library_with_item(&path)?;
+        let mut second = library.query_items(&Query::all())?.remove(0);
+        second.id = None;
+        second.path = directory.join("other.flac");
+        std::fs::write(&second.path, b"other")?;
+        let import = library.create_operation(OperationKind::ImportCopy, &[])?;
+        library.commit_import(&import, None, &[second])?;
+        library.complete_operation(&import)?;
+        let removal = RemovalPlan::build(&library, &Query::all(), true)?.approve(&library)?;
+        RemovalExecutor::new(&mut library).execute(removal)?;
+        let purge = PurgePlan::build(&library, 0)?;
+        assert_eq!(purge.len(), 2);
+        Ok((library, purge))
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn retained_file_claimed_by_another_operation_blocks_preview() -> Result<()> {
+        let temporary = tempfile::tempdir()?;
+        let (library, purge) = retained_pair(temporary.path())?;
+        let mut pending = purge.files[1].file.clone();
+        pending.staged = temporary.path().join("pending");
+        pending.source.clone_from(&purge.files[1].file.staged);
+        library.create_operation(OperationKind::ImportMove, &[pending])?;
+        assert!(
+            PurgePlan::build(&library, 0).is_err(),
+            "included a pending move source"
+        );
+        assert!(purge.paths().all(Path::exists));
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn retained_purge_rechecks_approval_before_permanent_deletion() -> Result<()> {
+        let temporary = tempfile::tempdir()?;
+        let (mut library, purge) = retained_pair(temporary.path())?;
+        let purge = purge.approve(&library)?;
+        library.conn.execute_batch(
+            "CREATE TEMP TRIGGER invalidate_purge
+             AFTER UPDATE OF state ON operation_journal
+             WHEN NEW.kind = 'purge-delete' AND NEW.state = 'db-committed'
+             BEGIN UPDATE durable_plans SET preview_json = '{}' WHERE id = NEW.plan_id; END;",
+        )?;
+        let result = PurgeExecutor::new(&mut library).execute(&purge);
+        assert!(result.is_err(), "deleted files after approval changed");
+        for _ in 0..2 {
+            assert_eq!(library.recover_pending()?.unresolved.len(), 1);
+            assert_eq!(std::fs::read_dir(temporary.path())?.count(), 2);
+        }
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn retained_replacement_blocks_the_whole_recovery() -> Result<()> {
+        let temporary = tempfile::tempdir()?;
+        let (mut library, purge) = retained_pair(temporary.path())?;
+        let files = prepare_purge_files(&purge)?;
+        let operation = library.create_operation(OperationKind::PurgeDelete, &files)?;
+        for file in &files {
+            std::fs::rename(&file.source, &file.staged)?;
+        }
+        library.set_operation_state(&operation, "db-committed", None)?;
+        std::fs::write(&files[1].staged, b"changed")?;
+        let report = library.recover_pending()?;
+        assert!(
+            files[0].staged.exists(),
+            "deleted the first file before validating the second"
+        );
+        assert_eq!(std::fs::read(&files[1].staged)?, b"changed");
+        assert_eq!(report.unresolved.len(), 1);
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn retained_owner_blocks_approval() -> Result<()> {
+        let temporary = tempfile::tempdir()?;
+        let (library, purge) = retained_pair(temporary.path())?;
+        library.conn.execute("UPDATE assets SET managed = 1", [])?;
+        assert!(
+            purge.approve(&library).is_err(),
+            "approved a file with an active identity"
+        );
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn retained_owner_after_approval_blocks_the_entire_purge() -> Result<()> {
+        let temporary = tempfile::tempdir()?;
+        let (mut library, purge) = retained_pair(temporary.path())?;
+        let purge = purge.approve(&library)?;
+        library.conn.execute(
+            "UPDATE assets SET managed = 1, entry_identity = NULL, absolute_path = ?1
+             WHERE id = (SELECT id FROM assets LIMIT 1)",
+            [purge.files[1].file.staged.to_string_lossy()],
+        )?;
+        let result = PurgeExecutor::new(&mut library).execute(&purge);
+        assert!(
+            purge.paths().all(Path::exists),
+            "deleted part of a conflicting selection: {result:?}"
+        );
+        assert!(result.is_err());
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn retained_selection_requires_the_saved_approval_and_original_evidence() -> Result<()> {
+        for change in [
+            "UPDATE operation_files SET owned_identity = 'changed' WHERE state = 'quarantined'",
+            "UPDATE durable_plans SET preview_json = '{}' WHERE kind = 'purge'",
+        ] {
+            let temporary = tempfile::tempdir()?;
+            let (mut library, purge) = retained_pair(temporary.path())?;
+            let purge = purge.approve(&library)?;
+            library.conn.execute(change, [])?;
+            let result = PurgeExecutor::new(&mut library).execute(&purge);
+            assert!(result.is_err(), "accepted stale purge evidence: {change}");
+            assert!(purge.paths().all(Path::exists));
+        }
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn retained_owner_stops_repeated_purge_recovery_before_any_cleanup() -> Result<()> {
+        for location in ["source", "stage", "cleanup"] {
+            let temporary = tempfile::tempdir()?;
+            let (mut library, purge) = retained_pair(temporary.path())?;
+            let journal = prepare_purge_files(&purge)?;
+            let operation = library.create_operation(OperationKind::PurgeDelete, &journal)?;
+            for (ordinal, file) in journal.iter().enumerate() {
+                std::fs::rename(&file.source, &file.staged)?;
+                library.set_file_state(&operation, ordinal, "quarantined")?;
+            }
+            library.set_operation_state(&operation, "db-committed", None)?;
+            let mut second = journal[1].staged.clone();
+            if location == "cleanup" {
+                second.set_file_name(format!(".rsbts-{operation}-1.purge-cleanup"));
+                std::fs::rename(&journal[1].staged, &second)?;
+            }
+            let owner = if location == "source" {
+                &journal[1].source
+            } else {
+                &second
+            };
+            library.conn.execute(
+                "UPDATE assets SET managed = 1, absolute_path = ?1, entry_identity = NULL
+                 WHERE id = (SELECT id FROM assets LIMIT 1)",
+                [owner.to_string_lossy()],
+            )?;
+            for _ in 0..2 {
+                let report = library.recover_pending()?;
+                assert!(
+                    journal[0].staged.exists() && second.exists(),
+                    "recovery deleted a file despite a conflict at {location}: {report:?}"
+                );
+                assert_eq!(report.unresolved.len(), 1);
+            }
+        }
         Ok(())
     }
 
