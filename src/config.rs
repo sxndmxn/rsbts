@@ -431,6 +431,11 @@ mod tests {
 
     #[test]
     fn audit_provider_scheduling_rejects_extreme_intervals() {
+        let mut allowed = Config::default();
+        allowed.musicbrainz.rate_limit_seconds = 60.0;
+        allowed.discogs.rate_limit_seconds = 60.0;
+        assert!(allowed.musicbrainz.validate().is_ok());
+        assert!(allowed.discogs.validate().is_ok());
         for seconds in [60.1, 1.0e19] {
             let mut config = Config::default();
             config.musicbrainz.rate_limit_seconds = seconds;

@@ -804,6 +804,18 @@ mod tests {
         )?;
         let result = TagProjectionExecutor::new(&mut library).execute(&plan);
         assert_eq!(std::fs::read(&path)?, b"concurrent edit");
+        let stage = PathBuf::from(library.conn.query_row(
+            "SELECT staged_path FROM operation_files WHERE role='tag-rewrite'",
+            [],
+            |r| r.get::<_, String>(0),
+        )?);
+        for _ in 0..2 {
+            assert!(stage.is_file());
+            assert_eq!(library.recover_pending()?.unresolved.len(), 1);
+            assert_eq!(std::fs::read(&path)?, b"concurrent edit");
+        }
+        std::fs::rename(&stage, temporary.path().join("review.wav"))?;
+        assert_eq!(library.recover_pending()?.unresolved, [] as [String; 0]);
         assert!(result.is_err());
         Ok(())
     }

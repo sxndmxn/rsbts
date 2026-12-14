@@ -1050,13 +1050,13 @@ impl Library {
         Ok(albums)
     }
 
-    /// Establish or refresh persistent ownership evidence for selected files.
+    /// Refresh evidence for existing managed files without adopting legacy paths.
     pub fn verify_items(
         &mut self,
         query: &Query,
         configured_root: &Path,
     ) -> Result<VerificationReport> {
-        self.verify_selected(query, configured_root, true)
+        self.verify_selected(query, configured_root, false)
     }
 
     /// Refresh known assets. An explicit adoption decision permits verified legacy audio.
@@ -4433,7 +4433,7 @@ fn recover_operation(operation: &PendingOperation) -> Result<()> {
     for (ordinal, file) in operation.files.iter().enumerate() {
         match (operation.kind, committed) {
             (OperationKind::TagWrite, false) if file.role == "tag-rewrite" => {
-                rollback_regular_import(file)?;
+                rollback_rewrite(operation, file, "tag-original")?;
             }
             (OperationKind::TagWrite, false) if file.role == "tag-original" => {
                 restore_quarantined(file)?;
@@ -4448,7 +4448,7 @@ fn recover_operation(operation: &PendingOperation) -> Result<()> {
                 }
             }
             (OperationKind::ArtworkWrite, false) if file.role == "artwork-rewrite" => {
-                rollback_regular_import(file)?;
+                rollback_rewrite(operation, file, "artwork-original")?;
             }
             (OperationKind::ArtworkWrite, false) if file.role == "artwork-original" => {
                 restore_quarantined(file)?;
@@ -4803,6 +4803,46 @@ fn rollback_entry(path: &Path, file: &JournalFile) -> Result<Option<PathBuf>> {
     } else {
         Ok(journal_entry_exists(path)?.then(|| path.to_path_buf()))
     }
+}
+
+// Check the captured original before discarding a completed rewrite. A concurrent
+// editor can change the original between the first read and the no-clobber rename.
+fn rollback_rewrite(operation: &PendingOperation, file: &JournalFile, role: &str) -> Result<()> {
+    if let Some(original) = operation
+        .files
+        .iter()
+        .find(|entry| entry.role == role && entry.source == file.destination)
+    {
+        let retained = journal_entry_exists(&original.staged)?;
+        let staged = rollback_entry(&file.staged, file)?;
+        if !retained && staged.is_none() && file.content_hash.is_some() {
+            // A reviewer can move the conflicting rewrite aside. Never remove the
+            // remaining file when no original is available for restoration.
+            let metadata = std::fs::symlink_metadata(&original.source)?;
+            if file.owned_identity.as_deref() == Some(file_identity(&metadata).as_str())
+                || journal_entry_exists(&owned_cleanup_path(&file.destination, file)?)?
+            {
+                return Err(Error::Recovery(
+                    "The original is missing. Preserve the rewrite for review.".into(),
+                ));
+            }
+            return Ok(());
+        }
+        if retained || (file.content_hash.is_some() && staged.is_some()) {
+            let path = if retained {
+                &original.staged
+            } else {
+                &original.source
+            };
+            verify_owned(path, original).map_err(|error| {
+                Error::Recovery(format!(
+                    "The original changed at {}. Preserve both versions and review {} before recovery. {error}",
+                    path.display(), file.staged.display()
+                ))
+            })?;
+        }
+    }
+    rollback_regular_import(file)
 }
 
 fn rollback_regular_import(file: &JournalFile) -> Result<()> {

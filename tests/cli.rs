@@ -527,7 +527,7 @@ fn file_command_fixture(
     library.import_migrated_groups(&[(None, vec![item])])?;
     assert_eq!(
         library
-            .verify_items(&rsbts::query::Query::all(), &library_directory)?
+            .verify_selected(&rsbts::query::Query::all(), &library_directory, true)?
             .verified,
         1
     );
@@ -1561,13 +1561,13 @@ fn migration_does_not_claim_a_replacement() -> Result<(), Box<dyn std::error::Er
     lib.import_migrated_groups(&[(None, vec![item])])?;
     let query = rsbts::query::Query::all();
     assert!(rsbts::remove::RemovalPlan::build(&lib, &query, true).is_err());
-    assert_eq!(lib.verify_items(&query, tmp.path())?.verified, 0);
+    assert_eq!(lib.verify_selected(&query, tmp.path(), true)?.verified, 0);
     assert_eq!(std::fs::read(&path)?, b"private note");
     std::fs::remove_file(&path)?;
-    assert_eq!(lib.verify_items(&query, tmp.path())?.verified, 0);
+    assert_eq!(lib.verify_selected(&query, tmp.path(), true)?.verified, 0);
     std::fs::copy("tests/fixtures/formats/flac.flac", &path)?;
-    assert_eq!(lib.verify_selected(&query, tmp.path(), false)?.verified, 0);
-    assert_eq!(lib.verify_items(&query, tmp.path())?.verified, 1);
+    assert_eq!(lib.verify_items(&query, tmp.path())?.verified, 0);
+    assert_eq!(lib.verify_selected(&query, tmp.path(), true)?.verified, 1);
     assert!(rsbts::remove::RemovalPlan::build(&lib, &query, true).is_ok());
     Ok(())
 }

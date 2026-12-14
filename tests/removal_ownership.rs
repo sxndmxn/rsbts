@@ -59,7 +59,12 @@ fn fixture(directory: &Path) -> Result<Library, Box<dyn std::error::Error>> {
     }
     let mut library = Library::open_in_memory()?;
     library.import_migrated_groups(&groups)?;
-    assert_eq!(library.verify_items(&Query::all(), directory)?.verified, 3);
+    assert_eq!(
+        library
+            .verify_selected(&Query::all(), directory, true)?
+            .verified,
+        3
+    );
     for (id, name) in [(1, "Selected"), (2, "Unselected")] {
         library.adopt_album_artwork(id, &directory.join(format!("{name}.jpg")))?;
     }

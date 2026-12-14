@@ -421,7 +421,7 @@ mod tests {
         assert_eq!(std::fs::read(&source)?, bytes);
         assert_eq!(
             library
-                .verify_items(&Query::all(), temporary.path())?
+                .verify_selected(&Query::all(), temporary.path(), true)?
                 .verified,
             1
         );

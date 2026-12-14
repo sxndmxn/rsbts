@@ -287,7 +287,7 @@ async fn link_rollback_after_catalog_failure_is_repeatable() -> TestResult {
     Connection::open(&db)?.execute_batch("CREATE TRIGGER reject_insert BEFORE INSERT ON items BEGIN SELECT RAISE(ABORT,'fault'); END;")?;
     assert!(ImportExecutor::new(&mut lib).execute(approved).is_err());
     for _ in 0..2 {
-        assert!(lib.recover_pending()?.unresolved.is_empty());
+        assert_eq!(lib.recover_pending()?.unresolved, [] as [String; 0]);
         assert!(!dest.is_symlink());
         assert!(file.is_file());
     }
@@ -305,7 +305,7 @@ fn credit_edit_preserves_dates_genres_positions_and_ids() -> TestResult {
     let before = rsbts::tags::read_tags(&file)?;
     let mut library = Library::open(&root.join("db"))?;
     library.import_migrated_groups(&[(None, vec![before.clone()])])?;
-    library.verify_items(&Query::all(), root)?;
+    library.verify_selected(&Query::all(), root, true)?;
     drop(library);
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_rsbts"))
         .arg("--config")
@@ -346,7 +346,7 @@ fn same_item_number_and_file_in_another_catalog_are_not_authority() -> TestResul
     let build = |name: &str| -> Result<Library, Box<dyn std::error::Error>> {
         let mut lib = Library::open(&root.join(name))?;
         lib.import_migrated_groups(&[(None, vec![item.clone()])])?;
-        lib.verify_items(&Query::all(), root)?;
+        lib.verify_selected(&Query::all(), root, true)?;
         Ok(lib)
     };
     let first = build("first.db")?;
@@ -370,6 +370,121 @@ fn duplicate_native_titles_and_albums_block_rewrites() -> TestResult {
         tags.push(key.into(), "Other".into());
         tags.save_to_path(&path, WriteOptions::new())?;
         assert!(rsbts::tags::read_tag_snapshot(&path).is_err(), "{key}");
+    }
+    Ok(())
+}
+
+#[test]
+fn saved_tag_plan_rejects_recycled_item_number() -> TestResult {
+    use rsbts::{
+        remove::{RemovalExecutor, RemovalPlan},
+        write::{TagWriteExecutor, TagWritePlan},
+    };
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let mut lib = Library::open(&root.join("catalog"))?;
+    let add = |lib: &mut Library, name: &str, edition: &str| -> TestResult {
+        let file = root.join(name);
+        track(&file, edition)?;
+        lib.import_migrated_groups(&[(None, vec![rsbts::tags::read_tags(&file)?])])?;
+        assert_eq!(lib.verify_selected(&Query::all(), root, true)?.verified, 1);
+        assert_eq!(lib.query_items(&Query::all())?[0].id, Some(1));
+        Ok(())
+    };
+    add(&mut lib, "first.flac", RELEASE)?;
+    let before = std::fs::read(root.join("first.flac"))?;
+    let old = TagWritePlan::build(&lib, &Query::all())?;
+    let remove = RemovalPlan::build(&lib, &Query::all(), false)?.approve(&lib)?;
+    RemovalExecutor::new(&mut lib).execute(remove)?;
+    add(&mut lib, "second.flac", OTHER)?;
+    let second = std::fs::read(root.join("second.flac"))?;
+    let result = TagWriteExecutor::new(&mut lib).execute(old);
+    assert_eq!(result.written, 0);
+    assert_eq!(result.failures.len(), 1);
+    assert_eq!(std::fs::read(root.join("first.flac"))?, before);
+    assert_eq!(std::fs::read(root.join("second.flac"))?, second);
+    Ok(())
+}
+
+#[test]
+fn verification_preserves_saved_root_and_respects_new_parent_policy() -> TestResult {
+    use rsbts::{remove::RemovalPlan, roots::RootState};
+    let tmp = tempfile::tempdir()?;
+    let dir = tmp.path().join("album");
+    std::fs::create_dir(&dir)?;
+    let file = dir.join("track.flac");
+    track(&file, RELEASE)?;
+    let db = tmp.path().join("catalog");
+    let mut lib = Library::open(&db)?;
+    lib.import_migrated_groups(&[(None, vec![rsbts::tags::read_tags(&file)?])])?;
+    lib.verify_selected(&Query::all(), tmp.path(), true)?;
+    let connection = Connection::open(&db)?;
+    let saved =
+        || connection.query_row("SELECT root_id FROM assets", [], |r| r.get::<_, String>(0));
+    let prior = saved()?;
+    let parent = lib.register_root(&dir)?;
+    for state in [RootState::ReadOnly, RootState::Offline] {
+        lib.set_root_state(parent.id(), state)?;
+        assert!(lib
+            .verify_items(&Query::all(), &tmp.path().join("other"))
+            .is_err());
+        assert!(RemovalPlan::build(&lib, &Query::all(), true).is_err());
+        assert_eq!(saved()?, prior);
+        assert!(file.is_file());
+    }
+    Ok(())
+}
+
+#[test]
+fn beets_artist_and_release_track_ids_keep_their_roles_after_write() -> TestResult {
+    use rsbts::write::{TagWriteExecutor, TagWritePlan};
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let audio = root.join("song.flac");
+    std::fs::copy("tests/fixtures/formats/flac.flac", &audio)?;
+    let old = root.join("source.db");
+    let db = root.join("catalog.db");
+    let source = Connection::open(&old)?;
+    source.execute_batch("CREATE TABLE albums(id INTEGER PRIMARY KEY);
+        CREATE TABLE items(id INTEGER PRIMARY KEY,path TEXT,title TEXT,artist TEXT,album TEXT,albumartist TEXT,mb_releasetrackid TEXT,mb_artistid TEXT,mb_albumartistid TEXT,mb_trackid TEXT);")?;
+    source.execute(
+        "INSERT INTO items VALUES (1,?1,'Song','Artist','Album','Group',?2,?3,?4,NULL)",
+        rusqlite::params![audio.to_str(), RELEASE, OTHER, RECORDING],
+    )?;
+    drop(source);
+    let migration = rsbts::beets::BeetsMigration::read(&old, None, None, db.clone())?;
+    assert_eq!(migration.groups[0].1[0].track_external_id, None);
+    let mut lib = Library::open(&db)?;
+    lib.import_migrated_groups(&migration.groups)?;
+    assert_eq!(lib.verify_selected(&Query::all(), root, true)?.verified, 1);
+    let count: u32 = Connection::open(&db)?.query_row(
+        "SELECT count(*) FROM external_ids WHERE entity_type='recording'",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(count, 0);
+    let item = lib.query_items(&Query::all())?.remove(0);
+    assert_eq!(item.track_external_id, None);
+    let plan = TagWritePlan::build(&lib, &Query::all())?;
+    let result = TagWriteExecutor::new(&mut lib).execute(plan);
+    assert_eq!(result.written, 1, "{result:?}");
+    let after = rsbts::tags::read_tags(&audio)?;
+    assert_eq!(after.track_external_id, None);
+    for (kind, value) in [
+        ("release-track", RELEASE),
+        ("artist", OTHER),
+        ("album-artist", RECORDING),
+    ] {
+        for data in [&item, &after] {
+            assert!(
+                data.extended
+                    .external_ids
+                    .iter()
+                    .any(|id| id.kind().replace('_', "-") == kind && id.value() == value),
+                "{:?}",
+                data.extended.external_ids
+            );
+        }
     }
     Ok(())
 }

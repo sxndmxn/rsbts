@@ -1,6 +1,6 @@
 # Public API compatibility
 
-`rsbts` 0.5 is a pre-1.0 Rust library and CLI. Minor releases may make
+`rsbts` 0.6 is a pre-1.0 Rust library and CLI. Minor releases may make
 intentional breaking API changes, but patch releases preserve the documented
 public API and machine-output contracts. Every intentional break requires a
 minor version bump, a changelog entry, and a migration note.
@@ -10,8 +10,12 @@ minor version bump, a changelog entry, and a migration note.
 Use `ImportPlanner` to scan and approve files. A serialized preview cannot authorize file changes.
 Use the read-only accessors on `ApprovedAlbumPlan` to inspect the approved fields.
 Build tag plans with `TagWritePlan::build`. Open a persistent library for destructive execution.
-Use `verify_selected` with adoption disabled to refresh existing assets.
-The `verify_items` method permits explicit adoption of the selection.
+Use `verify_items` to refresh managed files.
+Use `verify_selected(query, root, true)` only after you confirm ownership of each legacy file.
+The `PlannedTagWrite` type keeps the original file evidence private. Inspect projected changes with `changes()`.
+Rebuild old verification plans after the schema upgrade. The plan now records the managed asset revision.
+Update exhaustive matches on `AuditIssue` to handle `IncompatibleCatalogLink`.
+A provider set must route typed artwork through `fetch_artwork_for`. Single providers can use the default method.
 
 ## Migration from 0.4 to 0.5
 
