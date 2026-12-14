@@ -1571,3 +1571,73 @@ fn migration_does_not_claim_a_replacement() -> Result<(), Box<dyn std::error::Er
     assert!(rsbts::remove::RemovalPlan::build(&lib, &query, true).is_ok());
     Ok(())
 }
+
+#[test]
+fn empty_mutating_filters_never_create_a_catalog() -> Result<(), Box<dyn std::error::Error>> {
+    let temp = tempfile::tempdir()?;
+    let config = temp.path().join("config.toml");
+    std::fs::write(
+        &config,
+        "[library]\ndatabase='library.db'\ndirectory='music'\n",
+    )?;
+    for term in ["title::", "id:.."] {
+        for args in [
+            vec!["rm", "--delete", "--yes", term],
+            vec!["modify", "--yes", term, "title=abc"],
+            vec!["write", "--yes", term],
+            vec!["move", "--yes", term],
+            vec!["update", term],
+            vec!["verify", term],
+        ] {
+            assert!(!run(&config, &args)?.status.success(), "{args:?}");
+            assert!(!temp.path().join("library.db").exists(), "{args:?}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn dry_run_does_not_create_wal_companions() -> Result<(), Box<dyn std::error::Error>> {
+    let temp = tempfile::tempdir()?;
+    let db = temp.path().join("library.db");
+    let config = temp.path().join("config.toml");
+    std::fs::write(
+        &config,
+        "[library]\ndatabase='library.db'\ndirectory='music'\n",
+    )?;
+    drop(rsbts::db::Library::open(&db)?);
+    Connection::open(&db)?.pragma_update(None, "journal_mode", "WAL")?;
+    let before = std::fs::read(&db)?;
+    let result = run(&config, &["modify", "id:1", "title=plan", "--dry-run"])?;
+    assert!(!temp.path().join("library.db-shm").exists());
+    assert!(!temp.path().join("library.db-wal").exists());
+    assert_eq!(std::fs::read(db)?, before);
+    assert!(!result.status.success());
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn broken_output_cancels_mutation() -> Result<(), Box<dyn std::error::Error>> {
+    use std::os::unix::net::UnixStream;
+    let temp = tempfile::tempdir()?;
+    let (config, path) = file_command_fixture(temp.path())?;
+    let (reader, writer) = UnixStream::pair()?;
+    drop(reader);
+    let fd: std::os::fd::OwnedFd = writer.into();
+    let result = Command::new(env!("CARGO_BIN_EXE_rsbts"))
+        .arg("--config")
+        .arg(&config)
+        .args(["rm", "--delete", "--yes", "id:1"])
+        .stdout(std::process::Stdio::from(fd))
+        .output()?;
+    assert!(!result.status.success());
+    assert!(path.exists());
+    assert_eq!(
+        rsbts::db::Library::open(&temp.path().join("library.db"))?
+            .stats()?
+            .tracks,
+        1
+    );
+    Ok(())
+}

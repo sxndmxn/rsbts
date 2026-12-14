@@ -515,3 +515,13 @@ A reserved asset path blocks a new import.
 On Unix, staged copies start with owner access only. Published copies retain at most the owner's read and write permissions.
 Linux and Android copies preserve `user.*` attributes. macOS copies preserve extended attributes.
 The operation stops if required attributes cannot transfer. The source stays in place.
+
+## Command safety
+
+A mutation requires a nonempty filter value or a range with at least one bound.
+Import checks all proposed destinations before it asks for final approval.
+Removal lists each file, including album artwork. A file access error stops the selection.
+A closed output pipe during a mutation returns a failure. Earlier completed albums remain committed.
+An update preview flags changes outside the displayed fields.
+Previews refuse databases in write-ahead logging (WAL) mode to prevent changes to companion files.
+Use a consistent backup in DELETE journal mode for these previews.

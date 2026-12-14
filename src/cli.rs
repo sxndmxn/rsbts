@@ -774,10 +774,13 @@ async fn import(
         });
     }
 
+    let mut pending = Vec::new();
+    let mut destinations = std::collections::HashSet::new();
     for album_plan in plan.albums {
         if output == OutputFormat::Text {
             print_album_plan(&album_plan, streams)?;
         }
+        streams.finish()?;
         let decision = choose_import(&album_plan, dry_run, existing_tags, yes)?;
         if decision.choice == ApprovalChoice::Skip {
             if output == OutputFormat::Text {
@@ -828,15 +831,41 @@ async fn import(
         if output == OutputFormat::Text {
             print_approved(&approved, streams)?;
         }
+        for path in approved
+            .tracks()
+            .iter()
+            .map(|t| t.destination.as_path())
+            .chain(approved.artwork().map(|art| art.destination.as_path()))
+        {
+            if !destinations.insert(rsbts::naming::destination_key(path)?) {
+                return Err(Error::Import(format!(
+                    "Multiple groups target {}. Change the path format.",
+                    path.display()
+                ))
+                .into());
+            }
+        }
+        pending.push((album_plan.source_album, decision.selection, approved));
+    }
+    streams.finish()?;
+    if !pending.is_empty()
+        && !dry_run
+        && !yes
+        && !confirm("Import all listed files with these metadata and destinations?")?
+    {
+        return Ok(Outcome::Partial);
+    }
+    for (album, selection, approved) in pending {
+        let files=approved.tracks().iter().map(|t| serde_json::json!({"source":t.source,"destination":t.destination,"metadata":t.item})).collect::<Vec<_>>();
+        let details = serde_json::json!({"album":album,"selection":selection,"action":approved.action(),"files":files,
+            "artwork":approved.artwork().map(|a| serde_json::json!({"destination":a.destination,"original":a.original.path()}))});
         if dry_run {
             if output == OutputFormat::Text {
                 println!("  Dry run: no changes made");
             }
-            execution.push(serde_json::json!({
-                "album": album_plan.source_album,
-                "state": "previewed",
-                "selection": decision.selection,
-            }));
+            let mut result = details;
+            result["state"] = "previewed".into();
+            execution.push(result);
             continue;
         }
         match ImportExecutor::new(library).execute(approved) {
@@ -853,14 +882,16 @@ async fn import(
                         eprintln!("  Warning: post-commit cleanup required automatic recovery");
                     }
                 }
-                execution.push(serde_json::to_value(report)?);
+                let mut result = serde_json::to_value(report)?;
+                result["plan"] = details;
+                execution.push(result);
             }
             Err(error) => {
                 if output == OutputFormat::Text {
                     eprintln!("  Album failed: {}", terminal_safe(&error));
                 }
                 execution.push(serde_json::json!({
-                    "album": album_plan.source_album,
+                    "album": album,
                     "state": "failed",
                     "error": error.to_string(),
                 }));
@@ -916,13 +947,10 @@ fn choose_import(
     yes: bool,
 ) -> Result<ImportDecision> {
     if existing_tags {
-        if dry_run || yes || confirm("Import this album with existing tags?")? {
-            return Ok(ImportDecision::selected(
-                ApprovalChoice::AsIs,
-                "existing-tags",
-            ));
-        }
-        return Ok(ImportDecision::selected(ApprovalChoice::Skip, "declined"));
+        return Ok(ImportDecision::selected(
+            ApprovalChoice::AsIs,
+            "existing-tags",
+        ));
     }
 
     if dry_run || yes {
@@ -1151,7 +1179,7 @@ fn print_candidate_changes(
 }
 
 fn print_approved(plan: &ApprovedAlbumPlan, streams: &mut Streams<'_>) -> CliResult<()> {
-    outln!(streams, "  Planned destinations:");
+    outln!(streams, "  Planned destinations ({:?}):", plan.action());
     for track in plan.tracks() {
         outln!(
             streams,
@@ -1166,6 +1194,13 @@ fn print_approved(plan: &ApprovedAlbumPlan, streams: &mut Streams<'_>) -> CliRes
         );
     }
     if let Some(artwork) = plan.artwork() {
+        if !artwork.original_already_present {
+            outln!(
+                streams,
+                "    original artwork -> {}",
+                terminal_safe(artwork.original.path().display())
+            );
+        }
         outln!(
             streams,
             "    cover art -> {}",
@@ -1589,15 +1624,24 @@ fn update(
         match result {
             Ok((id, value)) if dry_run => {
                 let changes = core_field_changes(&item, &value);
-                if !changes.is_empty() {
+                let extended_changed = value.extended != item.extended
+                    || value.track_external_id != item.track_external_id
+                    || value.release_external_id != item.release_external_id;
+                if !changes.is_empty() || extended_changed {
                     previews.push(serde_json::json!({
                         "item_id": id,
                         "path": item.path,
-                        "changes": changes,
+                        "changes": changes,"partial":extended_changed,
                     }));
                     if output == OutputFormat::Text {
                         outln!(streams, "  {}", terminal_safe(item.path.display()));
                         write_field_changes(streams, &changes)?;
+                        if extended_changed {
+                            outln!(
+                                streams,
+                                "    Partial preview. Extended metadata or identifiers differ."
+                            );
+                        }
                     }
                 }
             }
@@ -1624,7 +1668,10 @@ fn update(
             outln!(
                 streams,
                 "Update preview: {} item(s) with core field changes; {} failed",
-                previews.len(),
+                previews
+                    .iter()
+                    .filter(|p| p["changes"].as_array().is_some_and(|c| !c.is_empty()))
+                    .count(),
                 failures.len()
             );
             outln!(streams, "No changes made");
@@ -1758,6 +1805,7 @@ fn write_tags(
         }
         return Ok(Outcome::Success);
     }
+    streams.finish()?;
     if !yes
         && !Confirm::new()
             .with_prompt("Write database metadata to every listed file?")
@@ -1853,6 +1901,7 @@ fn move_files(
         }
         return Ok(Outcome::Success);
     }
+    streams.finish()?;
     if !yes
         && !Confirm::new()
             .with_prompt("Move every listed file?")
@@ -2013,6 +2062,7 @@ fn migrate_beets(
             Outcome::Partial
         });
     }
+    streams.finish()?;
     if !yes
         && !Confirm::new()
             .with_prompt("Create the new rsbts database from this Beets library?")
@@ -2086,11 +2136,21 @@ fn remove(
         println!(
             "Removal plan: {} database row(s), {} existing file(s) to quarantine, {} missing file(s)",
             plan.items.len(),
-            plan.items.len().saturating_sub(plan.missing_files.len()) * usize::from(delete),
+            plan.files.len(),
             plan.missing_files.len()
         );
         for item in &plan.items {
-            println!("  {}", terminal_safe(item.path.display()));
+            println!("  row {}", terminal_safe(item.path.display()));
+        }
+        for file in &plan.files {
+            println!(
+                "  quarantine {} {}",
+                terminal_safe(&file.role),
+                terminal_safe(file.path.display())
+            );
+        }
+        for path in &plan.missing_files {
+            println!("  missing {}", terminal_safe(path.display()));
         }
     }
     if dry_run || plan.items.is_empty() {
@@ -2104,6 +2164,7 @@ fn remove(
         }
         return Ok(Outcome::Success);
     }
+    streams.finish()?;
     if !yes {
         let confirmed = Confirm::new()
             .with_prompt(if delete {
@@ -2260,6 +2321,7 @@ fn modify(
         }
         return Ok(Outcome::Success);
     }
+    streams.finish()?;
     if !yes && !confirm("Modify all listed items?")? {
         outln!(streams, "Cancelled; no changes made");
         return Ok(Outcome::Partial);
@@ -2795,6 +2857,7 @@ fn parse_naming_profile(value: &str) -> Result<NamingProfile> {
 }
 
 fn confirm(prompt: &str) -> Result<bool> {
+    io::stdout().flush().map_err(Error::Stdout)?;
     Confirm::new()
         .with_prompt(prompt)
         .default(false)
@@ -2832,6 +2895,7 @@ fn require_selection(query: &[String], operation: &str) -> Result<Query> {
         )));
     }
     let query = Query::parse_args(query)?;
+    query.validate_mutation()?;
     if !query.has_filters() {
         return Err(Error::Query(format!(
             "{operation} query requires an explicit filter; sort terms do not select items"

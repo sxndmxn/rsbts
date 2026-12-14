@@ -37,6 +37,7 @@ pub struct PlannedRemovalFile {
 
 impl RemovalPlan {
     pub fn build(library: &Library, query: &Query, delete_files: bool) -> Result<Self> {
+        query.validate_mutation()?;
         let items = library.query_items_bounded(query, 9_999)?;
         let mut missing_files = Vec::new();
         let mut files = Vec::new();
@@ -46,7 +47,7 @@ impl RemovalPlan {
                 if let Some(album_id) = item.album_id {
                     *selected_albums.entry(album_id).or_default() += 1;
                 }
-                if !item.path.exists() && !item.path.is_symlink() {
+                if !crate::db::journal_entry_exists(&item.path)? {
                     missing_files.push(item.path.clone());
                 } else {
                     let item_id = item.id.ok_or_else(|| {
@@ -68,12 +69,11 @@ impl RemovalPlan {
                 }
             }
         } else {
-            missing_files.extend(
-                items
-                    .iter()
-                    .filter(|item| !item.path.exists() && !item.path.is_symlink())
-                    .map(|item| item.path.clone()),
-            );
+            for item in &items {
+                if !crate::db::journal_entry_exists(&item.path)? {
+                    missing_files.push(item.path.clone());
+                }
+            }
         }
         Ok(Self {
             items,
@@ -543,7 +543,7 @@ impl<'a> RemovalExecutor<'a> {
         }
         if plan.delete_files {
             for path in &plan.missing_files {
-                if path.exists() || path.is_symlink() {
+                if crate::db::journal_entry_exists(path)? {
                     return Err(Error::Import(format!(
                         "file appeared after removal planning; preserving its row: {}",
                         path.display()

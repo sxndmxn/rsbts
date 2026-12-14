@@ -378,7 +378,16 @@ impl Library {
     /// Missing and legacy databases use in-memory views. Setup finishes before writes are disabled.
     /// A current schema is opened read-only without copying the database.
     pub fn open_snapshot(path: &Path) -> Result<Self> {
-        if path.exists() || path.is_symlink() {
+        if journal_entry_exists(path)? {
+            use std::io::Read as _;
+            let mut header = [0; 20];
+            let mut input = std::fs::File::open(path)?;
+            if input.metadata()?.len() >= 20 {
+                input.read_exact(&mut header)?;
+                if header[18] == 2 || header[19] == 2 {
+                    return Err(Error::Operation("Cannot preview a catalog in WAL mode without risking changes to its companion files. Use a consistent backup in DELETE mode.".into()));
+                }
+            }
             let source =
                 Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
             configure_connection(&source)?;
@@ -4514,7 +4523,7 @@ fn cleanup_owned_path_with(
     root.remove_file(acquired)
 }
 
-fn journal_entry_exists(path: &Path) -> Result<bool> {
+pub(crate) fn journal_entry_exists(path: &Path) -> Result<bool> {
     match std::fs::symlink_metadata(path) {
         Ok(_) => Ok(true),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
