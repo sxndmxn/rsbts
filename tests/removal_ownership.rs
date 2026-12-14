@@ -14,7 +14,7 @@ fn fixture(directory: &Path) -> Result<Library, Box<dyn std::error::Error>> {
     let mut groups = Vec::new();
     for (name, tracks) in [("Selected", 2), ("Unselected", 1)] {
         let artwork = directory.join(format!("{name}.jpg"));
-        std::fs::write(&artwork, format!("{name} artwork"))?;
+        image::RgbImage::new(3, 3).save(&artwork)?;
         let album = Album {
             id: None,
             album: name.into(),
@@ -29,7 +29,7 @@ fn fixture(directory: &Path) -> Result<Library, Box<dyn std::error::Error>> {
         for index in 1..=tracks {
             let title = format!("{name}-{index}");
             let path = directory.join(format!("{title}.flac"));
-            std::fs::write(&path, format!("{title} audio"))?;
+            std::fs::copy("tests/fixtures/formats/flac.flac", &path)?;
             let metadata = std::fs::metadata(&path)?;
             items.push(Item {
                 id: None,
@@ -59,6 +59,10 @@ fn fixture(directory: &Path) -> Result<Library, Box<dyn std::error::Error>> {
     }
     let mut library = Library::open_in_memory()?;
     library.import_migrated_groups(&groups)?;
+    assert_eq!(library.verify_items(&Query::all(), directory)?.verified, 3);
+    for (id, name) in [(1, "Selected"), (2, "Unselected")] {
+        library.adopt_album_artwork(id, &directory.join(format!("{name}.jpg")))?;
+    }
     Ok(library)
 }
 

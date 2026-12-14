@@ -284,6 +284,7 @@ impl<'a> TagProjectionExecutor<'a> {
 
     /// Execute an approved tag projection, retaining the verified original.
     pub fn execute(&mut self, plan: &TagProjectionPlan) -> Result<TagProjectionReceipt> {
+        self.library.require_persistent()?;
         self.library
             .require_tag_projection_review(plan)?
             .require_approved()?;
@@ -452,6 +453,10 @@ impl<'a> TagProjectionExecutor<'a> {
         self.library
             .set_operation_state(operation_id, "finalizing", None)?;
         root.rename_noreplace(&plan.path, original)?;
+        if let Err(error) = revalidate_source_at(root, plan, original) {
+            root.rename_noreplace(original, &plan.path)?;
+            return Err(error);
+        }
         self.library
             .set_file_state(operation_id, 1, "quarantined")?;
         root.rename_noreplace(rewrite, &plan.path)?;
@@ -594,10 +599,18 @@ impl<'a> TagProjectionExecutor<'a> {
 }
 
 fn revalidate_source(root: &AnchoredRoot, plan: &TagProjectionPlan) -> Result<()> {
-    let metadata = root.entry_metadata(&plan.path)?;
-    let digests = digest_reader(root.open_file(&plan.path)?)?;
-    let essence = decoded_audio_essence_hash_from_file(root.open_file(&plan.path)?, &plan.path)?;
-    let snapshot = read_tag_snapshot_from_file(root.open_file(&plan.path)?)?;
+    revalidate_source_at(root, plan, &plan.path)
+}
+
+fn revalidate_source_at(
+    root: &AnchoredRoot,
+    plan: &TagProjectionPlan,
+    captured: &Path,
+) -> Result<()> {
+    let metadata = root.entry_metadata(captured)?;
+    let digests = digest_reader(root.open_file(captured)?)?;
+    let essence = decoded_audio_essence_hash_from_file(root.open_file(captured)?, &plan.path)?;
+    let snapshot = read_tag_snapshot_from_file(root.open_file(captured)?)?;
     if !metadata.is_file()
         || metadata.file_type().is_symlink()
         || file_identity(&metadata) != plan.source_identity
@@ -692,7 +705,7 @@ mod tests {
 
     fn managed_library(path: &Path) -> Result<(Library, i64)> {
         let metadata = std::fs::metadata(path)?;
-        let mut library = Library::open_in_memory()?;
+        let mut library = Library::open(&path.with_extension("test.db"))?;
         let operation = library.create_operation(OperationKind::ImportCopy, &[])?;
         let album = Album {
             id: None,

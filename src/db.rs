@@ -610,6 +610,9 @@ impl Library {
                 has_owner,
             ) = row?;
             if !managed {
+                if has_owner && verification_state == "unverified" {
+                    issues.push(AuditIssue::UnverifiedAsset { asset_id, path });
+                }
                 continue;
             }
             if !has_owner {
@@ -756,6 +759,22 @@ impl Library {
         })
     }
 
+    fn check_move_cleanup(&self, operation: &PendingOperation) -> Result<()> {
+        if operation.kind == OperationKind::ImportMove
+            && matches!(operation.state.as_str(), "db-committed" | "cleanup-pending")
+        {
+            for file in operation.files.iter().filter(|f| f.role == "track") {
+                self.require_path_root_mutation(&file.source)?;
+                if self.is_managed_source(&file.source)? {
+                    return Err(Error::Recovery(
+                        "The move source has an active owner.".into(),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Reconcile journaled filesystem operations. This method is explicit for library callers.
     pub fn recover_pending(&mut self) -> Result<RecoveryReport> {
         self.recover_interrupted_provider_jobs()?;
@@ -765,7 +784,8 @@ impl Library {
             let result = if operation.kind == OperationKind::PurgeDelete {
                 self.recover_purge(&operation)
             } else {
-                recover_operation(&operation)
+                self.check_move_cleanup(&operation)
+                    .and_then(|()| recover_operation(&operation))
             };
             match result {
                 Ok(()) => {
@@ -993,6 +1013,17 @@ impl Library {
         query: &Query,
         configured_root: &Path,
     ) -> Result<VerificationReport> {
+        self.verify_selected(query, configured_root, true)
+    }
+
+    /// Refresh known assets. An explicit adoption decision permits verified legacy audio.
+    pub fn verify_selected(
+        &mut self,
+        query: &Query,
+        configured_root: &Path,
+        adopt: bool,
+    ) -> Result<VerificationReport> {
+        let exclusions = self.import_exclusions()?;
         let items = self.query_items_bounded(query, 9_999)?;
         let mut prepared = Vec::new();
         let mut report = VerificationReport::default();
@@ -1000,7 +1031,44 @@ impl Library {
             let Some(item_id) = item.id else {
                 continue;
             };
+            let prior = self.conn.query_row("SELECT a.id,a.absolute_path,a.managed,a.verification_state FROM assets a JOIN item_assets ia ON ia.asset_id=a.id WHERE ia.item_id=?1 AND ia.relationship='audio'",[item_id],|row| Ok((row.get::<_,String>(0)?,PathBuf::from(row.get::<_,String>(1)?),row.get::<_,bool>(2)?,row.get::<_,String>(3)?))).optional()?;
+            let adopting = prior
+                .as_ref()
+                .is_none_or(|(_, _, managed, state)| !managed || state == "unverified");
+            if let Some((id, path, _, _)) = &prior {
+                if path != &item.path {
+                    return Err(Error::Import(
+                        "The item path differs from the asset path.".into(),
+                    ));
+                }
+                self.require_asset_root_mutation(id)?;
+            }
+            if adopting {
+                self.require_path_root_mutation(&item.path)?;
+                if !adopt {
+                    report.skipped.push((
+                        item_id,
+                        item.path,
+                        "Review ownership and use verify --adopt to claim this audio.".into(),
+                    ));
+                    continue;
+                }
+                exclusions.check_import(&item.path)?;
+            }
             match prepare_asset(&item.path, "audio") {
+                Ok(asset)
+                    if adopting
+                        && asset.verification_state == "verified"
+                        && (asset.media_json.is_none()
+                            || item.path.is_symlink()
+                            || asset.audio_essence_hash.is_none()) =>
+                {
+                    report.skipped.push((
+                        item_id,
+                        item.path,
+                        "Cannot adopt this file. Verify regular, decodable audio first.".into(),
+                    ));
+                }
                 Ok(asset) if asset.verification_state == "verified" => {
                     let root = item
                         .path
@@ -1019,7 +1087,6 @@ impl Library {
 
         let transaction = self.conn.transaction()?;
         for (item_id, asset, root) in prepared {
-            let root_id = find_or_insert_root(&transaction, root.as_deref())?;
             let existing = transaction
                 .query_row(
                     "SELECT asset_id FROM item_assets
@@ -1029,8 +1096,9 @@ impl Library {
                 )
                 .optional()?;
             if let Some(asset_id) = existing {
-                update_asset(&transaction, &asset_id, &root_id, root.as_deref(), &asset)?;
+                update_asset(&transaction, &asset_id, &asset)?;
             } else {
+                let root_id = find_or_insert_root(&transaction, root.as_deref())?;
                 let asset_id = insert_asset(&transaction, &root_id, root.as_deref(), &asset)?;
                 transaction.execute(
                     "INSERT INTO item_assets (item_id, asset_id, relationship)
@@ -1319,6 +1387,29 @@ impl Library {
         Ok(modified_ids.len())
     }
 
+    pub(crate) fn require_persistent(&self) -> Result<()> {
+        if self._lease.is_none() || self.path.is_none() {
+            return Err(Error::Lease(
+                "File changes require a persistent catalog with an exclusive lock.".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn require_unreserved_path(&self, path: &Path) -> Result<()> {
+        if self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM assets WHERE absolute_path=?1)",
+            [path_to_storage(path)?],
+            |r| r.get::<_, bool>(0),
+        )? {
+            return Err(Error::Import(format!(
+                "An existing asset reserves {}. Choose another destination.",
+                path.display()
+            )));
+        }
+        Ok(())
+    }
+
     pub(crate) fn is_managed_source(&self, path: &Path) -> Result<bool> {
         let path = path_to_storage(path)?;
         Ok(self.conn.query_row(
@@ -1358,7 +1449,14 @@ impl Library {
             for item in items {
                 validate_item_metadata(item)?;
             }
-            prepared_groups.push(prepare_import_assets(album.as_ref(), items)?);
+            let mut assets = items
+                .iter()
+                .map(|i| unverified_asset(&i.path, "audio"))
+                .collect::<Vec<_>>();
+            if let Some(path) = album.as_ref().and_then(|a| a.artpath.as_ref()) {
+                assets.push(unverified_asset(path, "artwork"));
+            }
+            prepared_groups.push(assets);
         }
 
         let transaction = self.conn.transaction()?;
@@ -1508,6 +1606,30 @@ impl Library {
                 |row| row.get(0),
             )
             .map_err(Into::into)
+    }
+
+    /// Adopt a specific legacy album picture after checking its owner and media.
+    pub fn adopt_album_artwork(&mut self, album_id: i64, path: &Path) -> Result<()> {
+        let id:String=self.conn.query_row("SELECT a.id FROM assets a JOIN album_assets aa ON a.id=aa.asset_id
+            WHERE a.absolute_path=?1 AND aa.album_id=?2 AND a.role='artwork' AND a.verification_state='unverified'
+            AND (SELECT count(*) FROM album_assets WHERE asset_id=a.id)=1",params![path_to_storage(path)?,album_id],|row|row.get(0))?;
+        self.require_asset_root_mutation(&id)?;
+        self.import_exclusions()?.check_import(path)?;
+        let root = AnchoredRoot::open(
+            path.parent()
+                .ok_or_else(|| Error::Artwork("Missing artwork directory.".into()))?,
+        )?;
+        let bytes = crate::artwork::read_artwork(&root, path)?;
+        let image = crate::artwork::validate_artwork(&bytes)?;
+        let asset = prepare_asset(path, "artwork")?;
+        if asset.sha256.as_deref() != Some(image.sha256()) || !root.entry_metadata(path)?.is_file()
+        {
+            return Err(Error::Artwork("The artwork changed.".into()));
+        }
+        let transaction = self.conn.transaction()?;
+        update_asset(&transaction, &id, &asset)?;
+        transaction.commit()?;
+        Ok(())
     }
 
     pub(crate) fn verified_assets_for_album(
@@ -3686,23 +3808,27 @@ fn prepare_import_assets(album: Option<&Album>, items: &[Item]) -> Result<Vec<Pr
     Ok(assets)
 }
 
+fn unverified_asset(path: &Path, role: &'static str) -> PreparedAsset {
+    PreparedAsset {
+        id: uuid::Uuid::new_v4().to_string(),
+        path: path.to_path_buf(),
+        role,
+        verification_state: "unverified",
+        byte_size: None,
+        blake3: None,
+        sha256: None,
+        mtime: None,
+        entry_identity: None,
+        media_json: None,
+        audio_essence_hash: None,
+    }
+}
+
 fn prepare_asset(path: &Path, role: &'static str) -> Result<PreparedAsset> {
     let before = match std::fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(PreparedAsset {
-                id: uuid::Uuid::new_v4().to_string(),
-                path: path.to_path_buf(),
-                role,
-                verification_state: "unverified",
-                byte_size: None,
-                blake3: None,
-                sha256: None,
-                mtime: None,
-                entry_identity: None,
-                media_json: None,
-                audio_essence_hash: None,
-            });
+            return Ok(unverified_asset(path, role));
         }
         Err(error) => return Err(error.into()),
     };
@@ -3821,7 +3947,7 @@ fn insert_asset(
           verification_state, byte_size, blake3, sha256, audio_essence_hash,
           mtime, entry_identity, media_json,
           first_seen_at, last_verified_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?14)",
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6='verified', ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?14)",
         params![
             asset.id,
             root_id,
@@ -3942,33 +4068,19 @@ fn store_artwork_metadata(
 fn update_asset(
     transaction: &Transaction<'_>,
     asset_id: &str,
-    root_id: &str,
-    root: Option<&Path>,
     asset: &PreparedAsset,
 ) -> Result<()> {
     let absolute_path = path_to_storage(&asset.path)?;
-    let relative = match root {
-        Some(root) => asset.path.strip_prefix(root).map_err(|_error| {
-            Error::Import(format!(
-                "asset is outside its configured library root: {}",
-                asset.path.display()
-            ))
-        })?,
-        None => asset.path.as_path(),
-    };
-    let relative = path_to_storage(relative)?;
     let now = crate::format_timestamp(Timestamp::now());
     let changed = transaction.execute(
         "UPDATE assets
-         SET root_id = ?1, relative_path = ?2, absolute_path = ?3, role = ?4,
-             managed = 1, verification_state = ?5, byte_size = ?6,
-             blake3 = ?7, sha256 = ?8, audio_essence_hash = ?9,
-             mtime = ?10, entry_identity = ?11, media_json = ?12,
-             projection_state = 'current', last_verified_at = ?13
-         WHERE id = ?14",
+         SET role = ?2,
+             managed = 1, verification_state = ?3, byte_size = ?4,
+             blake3 = ?5, sha256 = ?6, audio_essence_hash = ?7,
+             mtime = ?8, entry_identity = ?9, media_json = ?10,
+             projection_state = 'current', last_verified_at = ?11
+         WHERE absolute_path = ?1 AND id = ?12",
         params![
-            root_id,
-            relative,
             absolute_path,
             asset.role,
             asset.verification_state,

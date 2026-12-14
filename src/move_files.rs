@@ -129,6 +129,7 @@ impl<'a> MoveExecutor<'a> {
     }
 
     fn move_one(&mut self, track: &PlannedTrack) -> Result<()> {
+        self.library.require_persistent()?;
         let item_id = self
             .library
             .require_current_file_plan(&track.item, &track.source)?;
@@ -270,7 +271,7 @@ mod tests {
             singleton: true,
             extended: ExtendedMetadata::default(),
         };
-        let mut library = Library::open_in_memory()?;
+        let mut library = Library::open(&source.with_extension("test.db"))?;
         let import = library.create_operation(OperationKind::ImportInPlace, &[])?;
         library.commit_import_at_root_with_artwork(&import, None, &[item], root, None)?;
         library.complete_operation(&import)?;
@@ -402,7 +403,8 @@ mod tests {
         let temporary = tempfile::tempdir()?;
         let source = temporary.path().join("incoming.flac");
         let destination_root = temporary.path().join("organized");
-        std::fs::write(&source, b"generated audio")?;
+        let bytes = std::fs::read("tests/fixtures/formats/flac.flac")?;
+        std::fs::write(&source, &bytes)?;
         let mut library = library_with_item(&source, None)?;
         library
             .conn
@@ -412,7 +414,7 @@ mod tests {
             MovePlan::build(&library, &Query::all(), &destination_root, "$artist/$title").is_err(),
             "unverified legacy assets entered a destructive move plan"
         );
-        assert_eq!(std::fs::read(&source)?, b"generated audio");
+        assert_eq!(std::fs::read(&source)?, bytes);
         assert_eq!(
             library
                 .verify_items(&Query::all(), temporary.path())?
@@ -520,7 +522,7 @@ mod tests {
             singleton: true,
             extended: ExtendedMetadata::default(),
         };
-        let mut library = Library::open_in_memory()?;
+        let mut library = Library::open(&source.with_extension("test.db"))?;
         let import = library.create_operation(OperationKind::ImportInPlace, &[])?;
         library.commit_import(&import, None, &[item])?;
         library.complete_operation(&import)?;

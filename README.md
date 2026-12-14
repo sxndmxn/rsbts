@@ -277,7 +277,7 @@ for command-line syntax errors.
 - One OS-backed collection lease excludes concurrent mutation and recovery.
 - Every managed file has a path-independent asset UUID, BLAKE3 operational
   digest, SHA-256 archival digest, byte size, filesystem identity, and explicit
-  verification state. Legacy rows are unverified until `verify` proves them.
+  verification state. Legacy rows stay unverified until explicit adoption.
 - Preview, durable approval, and execution are separate. Execution revalidates
   source identity and destination state at the filesystem boundary.
 - Linux mutations use directory-handle-anchored, symlink-rejecting I/O and
@@ -499,3 +499,19 @@ normative requirements above.
 ## License
 
 MIT
+
+## File ownership and review
+
+Beets migration records paths without claiming the files. Review each path and confirm ownership before adoption.
+Run `rsbts verify --adopt id:1` to adopt a selected audio file.
+The file must contain decodable audio. Ordinary `verify` preserves the saved root.
+All registered parent directories must permit changes. The library method `adopt_album_artwork` checks a specific picture before adoption.
+
+Destructive operations require a locked database on disk.
+Import checks source identity and content during scanning and again before publication.
+The link policy includes the starting path. Use `move` for files that the catalog already manages.
+A reserved asset path blocks a new import.
+
+On Unix, staged copies start with owner access only. Published copies retain at most the owner's read and write permissions.
+Linux and Android copies preserve `user.*` attributes. macOS copies preserve extended attributes.
+The operation stops if required attributes cannot transfer. The source stays in place.

@@ -633,6 +633,7 @@ impl<'a> EmbeddedArtworkExecutor<'a> {
     }
 
     pub fn execute(&mut self, plan: &EmbeddedArtworkPlan) -> Result<EmbeddedArtworkReceipt> {
+        self.library.require_persistent()?;
         self.library
             .require_embedded_artwork_review(plan)?
             .require_approved()?;
@@ -823,6 +824,10 @@ impl<'a> EmbeddedArtworkExecutor<'a> {
         self.library
             .set_operation_state(operation, "finalizing", None)?;
         root.rename_noreplace(&plan.audio_path, original_audio)?;
+        if let Err(error) = revalidate_audio_at(root, plan, original_audio) {
+            root.rename_noreplace(original_audio, &plan.audio_path)?;
+            return Err(error);
+        }
         self.library.set_file_state(operation, 1, "quarantined")?;
         root.rename_noreplace(rewrite, &plan.audio_path)?;
         self.library.set_file_state(operation, 0, "finalized")?;
@@ -982,6 +987,7 @@ impl<'a> ExternalArtworkExecutor<'a> {
     }
 
     pub fn execute(&mut self, plan: &ExternalArtworkPlan) -> Result<ExternalArtworkReceipt> {
+        self.library.require_persistent()?;
         self.library
             .require_external_artwork_review(plan)?
             .require_approved()?;
@@ -1404,11 +1410,19 @@ fn relative_utf8(root: &Path, path: &Path) -> Result<String> {
 }
 
 fn revalidate_audio(root: &AnchoredRoot, plan: &EmbeddedArtworkPlan) -> Result<()> {
-    let metadata = root.entry_metadata(&plan.audio_path)?;
-    let digests = digest_reader(root.open_file(&plan.audio_path)?)?;
+    revalidate_audio_at(root, plan, &plan.audio_path)
+}
+
+fn revalidate_audio_at(
+    root: &AnchoredRoot,
+    plan: &EmbeddedArtworkPlan,
+    captured: &Path,
+) -> Result<()> {
+    let metadata = root.entry_metadata(captured)?;
+    let digests = digest_reader(root.open_file(captured)?)?;
     let essence =
-        decoded_audio_essence_hash_from_file(root.open_file(&plan.audio_path)?, &plan.audio_path)?;
-    let snapshot = read_tag_snapshot_from_file(root.open_file(&plan.audio_path)?)?;
+        decoded_audio_essence_hash_from_file(root.open_file(captured)?, &plan.audio_path)?;
+    let snapshot = read_tag_snapshot_from_file(root.open_file(captured)?)?;
     if !metadata.is_file()
         || metadata.file_type().is_symlink()
         || file_identity(&metadata) != plan.audio_identity
@@ -1522,7 +1536,7 @@ mod tests {
     )]
     fn managed_library(audio: &Path, artwork: &Path) -> Result<(Library, String, String)> {
         let metadata = std::fs::metadata(audio)?;
-        let mut library = Library::open_in_memory()?;
+        let mut library = Library::open(&audio.with_extension("test.db"))?;
         let root_path = audio
             .parent()
             .ok_or_else(|| Error::Artwork("test audio has no parent".into()))?;

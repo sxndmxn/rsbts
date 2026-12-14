@@ -10,6 +10,8 @@ use crate::{Error, Item, Result};
 
 #[derive(Debug, Clone)]
 pub struct PlannedTagWrite {
+    catalog: Option<PathBuf>,
+    asset_id: String,
     pub item: Item,
     pub source_identity: String,
     pub source_hash: String,
@@ -25,11 +27,6 @@ pub struct TagWritePlan {
 impl TagWritePlan {
     pub fn build(library: &Library, query: &Query) -> Result<Self> {
         let mut files = Vec::new();
-        // A read-only preview has no execution phase to report individual projection errors.
-        let preview = library.conn.is_readonly(rusqlite::MAIN_DB)?
-            || library
-                .conn
-                .pragma_query_value(None, "query_only", |row| row.get::<_, bool>(0))?;
         for item in library.query_items_bounded(query, 9_999)? {
             let metadata = std::fs::symlink_metadata(&item.path)?;
             if metadata.file_type().is_symlink() || !metadata.is_file() {
@@ -38,7 +35,7 @@ impl TagWritePlan {
                     item.path.display()
                 )));
             }
-            if preview {
+            {
                 let id = item
                     .id
                     .ok_or_else(|| Error::Import("The item has no catalog ID.".into()))?;
@@ -48,7 +45,12 @@ impl TagWritePlan {
                     TagProfile::ArchivalNativeRich,
                 )?;
             }
+            let id = item
+                .id
+                .ok_or_else(|| Error::Import("The item has no ID.".into()))?;
             files.push(PlannedTagWrite {
+                catalog: library.path().map(std::path::Path::to_owned),
+                asset_id: library.verified_asset_for_item(id, &item.path)?.asset_id,
                 source_identity: file_identity(&metadata),
                 source_hash: hash_path(&item.path)?,
                 source_size: metadata.len(),
@@ -99,8 +101,17 @@ impl<'a> TagWriteExecutor<'a> {
         let item_id = self
             .library
             .require_current_file_plan(&plan.item, &plan.item.path)?;
-        self.library
-            .verified_asset_for_item(item_id, &plan.item.path)?;
+        if self.library.path() != plan.catalog.as_deref()
+            || self
+                .library
+                .verified_asset_for_item(item_id, &plan.item.path)?
+                .asset_id
+                != plan.asset_id
+        {
+            return Err(Error::Import(
+                "The planned catalog or asset changed.".into(),
+            ));
+        }
         validate_source(plan)?;
         let projection = self.library.plan_tag_projection(
             item_id,
@@ -287,7 +298,7 @@ mod tests {
         let bytes = minimal_wav();
         std::fs::write(&path, &bytes)?;
         let item = crate::tags::read_tags(&path)?;
-        let mut library = Library::open_in_memory()?;
+        let mut library = Library::open(&path.with_extension("test.db"))?;
         let import = library.create_operation(OperationKind::ImportInPlace, &[])?;
         library.commit_import(&import, None, &[item])?;
         library.complete_operation(&import)?;
@@ -502,7 +513,7 @@ mod tests {
         item.extended
             .flexible_fields
             .insert("user_rating".into(), crate::FlexibleValue::Integer(42));
-        let mut library = Library::open_in_memory()?;
+        let mut library = Library::open(&path.with_extension("test.db"))?;
         let import = library.create_operation(OperationKind::ImportInPlace, &[])?;
         library.commit_import(&import, None, &[item])?;
         library.complete_operation(&import)?;
@@ -588,7 +599,7 @@ mod tests {
             singleton: true,
             extended,
         };
-        let mut library = Library::open_in_memory()?;
+        let mut library = Library::open(&path.with_extension("test.db"))?;
         let import = library.create_operation(OperationKind::ImportInPlace, &[])?;
         library.commit_import(&import, None, &[item])?;
         library.complete_operation(&import)?;

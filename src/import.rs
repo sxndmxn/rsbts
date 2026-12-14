@@ -92,6 +92,9 @@ pub struct ImportPlan {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AlbumPlan {
+    /// Only a live scan supplies evidence for approval.
+    #[serde(skip)]
+    pub evidence: ScanEvidence,
     pub source_artist: String,
     pub source_album: String,
     pub items: Vec<Item>,
@@ -167,7 +170,21 @@ pub enum ApprovalChoice {
     Skip,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
+pub struct ScanEvidence(HashMap<PathBuf, SourceFingerprint>);
+
+impl ScanEvidence {
+    fn take_group(&mut self, items: &[Item]) -> Self {
+        Self(
+            items
+                .iter()
+                .filter_map(|i| self.0.remove_entry(&i.path))
+                .collect(),
+        )
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SourceFingerprint {
     pub size: u64,
     pub modified: SystemTime,
@@ -197,12 +214,77 @@ pub struct PlannedArtwork {
 
 #[derive(Debug, Clone)]
 pub struct ApprovedAlbumPlan {
-    pub album: Option<Album>,
-    pub tracks: Vec<PlannedTrack>,
-    pub artwork: Option<PlannedArtwork>,
-    pub action: Action,
-    pub library_dir: PathBuf,
-    pub warnings: Vec<String>,
+    album: Option<Album>,
+    tracks: Vec<PlannedTrack>,
+    artwork: Option<PlannedArtwork>,
+    action: Action,
+    library_dir: PathBuf,
+    warnings: Vec<String>,
+    directories: HashMap<PathBuf, String>,
+    catalog: Option<PathBuf>,
+}
+
+impl ApprovedAlbumPlan {
+    pub fn tracks(&self) -> &[PlannedTrack] {
+        &self.tracks
+    }
+    pub const fn artwork(&self) -> Option<&PlannedArtwork> {
+        self.artwork.as_ref()
+    }
+    pub const fn album(&self) -> Option<&Album> {
+        self.album.as_ref()
+    }
+    pub const fn action(&self) -> Action {
+        self.action
+    }
+    pub fn library_dir(&self) -> &Path {
+        &self.library_dir
+    }
+    pub fn warnings(&self) -> &[String] {
+        &self.warnings
+    }
+
+    fn pin_parents(&mut self) -> Result<()> {
+        for destination in self.tracks.iter().map(|t| t.destination.as_path()).chain(
+            self.artwork
+                .iter()
+                .flat_map(|art| [art.destination.as_path(), art.original.path()]),
+        ) {
+            for parent in destination.ancestors().skip(1) {
+                if self.directories.contains_key(parent) {
+                    break;
+                }
+                match std::fs::symlink_metadata(parent) {
+                    Ok(meta) if meta.is_dir() => {
+                        self.directories
+                            .insert(parent.to_path_buf(), file_object_identity(&meta));
+                        break;
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+                    _ => {
+                        return Err(Error::Root(format!(
+                            "Cannot pin directory {}",
+                            parent.display()
+                        )))
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn check_parents(&self) -> Result<()> {
+        for (parent, identity) in &self.directories {
+            let meta = std::fs::symlink_metadata(parent)?;
+            if !meta.is_dir() || file_object_identity(&meta) != *identity {
+                return Err(Error::Root(format!(
+                    "Directory changed after approval: {}",
+                    parent.display()
+                )));
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -236,11 +318,12 @@ impl<'a> ImportPlanner<'a> {
     /// Scan existing tags without querying metadata providers.
     pub fn plan_existing_tags(&self, paths: &[PathBuf]) -> ImportPlan {
         let progress = ConsoleProgress::new();
-        let (items, scan_issues) =
+        let (items, scan_issues, mut evidence) =
             scan_paths(self.library, paths, self.options.follow_symlinks, &progress);
         let albums = group_into_albums(items)
             .into_iter()
             .map(|group| AlbumPlan {
+                evidence: evidence.take_group(&group.items),
                 source_artist: group.artist,
                 source_album: group.album,
                 items: group.items,
@@ -265,7 +348,7 @@ impl<'a> ImportPlanner<'a> {
     )]
     pub async fn plan(&self, paths: &[PathBuf]) -> ImportPlan {
         let progress = ConsoleProgress::new();
-        let (items, scan_issues) =
+        let (items, scan_issues, mut evidence) =
             scan_paths(self.library, paths, self.options.follow_symlinks, &progress);
         let groups = group_into_albums(items);
         let mut albums = Vec::with_capacity(groups.len());
@@ -285,6 +368,7 @@ impl<'a> ImportPlanner<'a> {
                     .await
                 {
                     Ok(tracks) => albums.push(AlbumPlan {
+                        evidence: evidence.take_group(&group.items),
                         source_artist: group.artist,
                         source_album: group.album,
                         candidates: score_track_candidates(
@@ -299,6 +383,7 @@ impl<'a> ImportPlanner<'a> {
                         singleton: true,
                     }),
                     Err(error) => albums.push(AlbumPlan {
+                        evidence: evidence.take_group(&group.items),
                         source_artist: group.artist,
                         source_album: group.album,
                         items: group.items,
@@ -342,6 +427,7 @@ impl<'a> ImportPlanner<'a> {
                             .join("; ")
                     });
                     albums.push(AlbumPlan {
+                        evidence: evidence.take_group(&group.items),
                         source_artist: group.artist,
                         source_album: group.album,
                         candidates: score_candidates(
@@ -358,6 +444,7 @@ impl<'a> ImportPlanner<'a> {
                     });
                 }
                 Err(error) => albums.push(AlbumPlan {
+                    evidence: evidence.take_group(&group.items),
                     source_artist: group.artist,
                     source_album: group.album,
                     items: group.items,
@@ -389,13 +476,15 @@ impl<'a> ImportPlanner<'a> {
 
         let selected = selected_candidate(plan, choice)?;
         let (mut album, items) = album_and_items(plan, selected);
-        let tracks = self.plan_tracks(items)?;
+        let tracks = self.plan_tracks(items, &plan.evidence)?;
         let mut warnings = Vec::new();
         let artwork = self
             .plan_artwork(selected, &tracks, album.as_mut(), &mut warnings)
             .await?;
 
-        let approved = ApprovedAlbumPlan {
+        let mut approved = ApprovedAlbumPlan {
+            directories: HashMap::new(),
+            catalog: self.library.path().map(Path::to_owned),
             album,
             tracks,
             artwork,
@@ -403,11 +492,12 @@ impl<'a> ImportPlanner<'a> {
             library_dir: self.options.library_dir.clone(),
             warnings,
         };
+        approved.pin_parents()?;
         validate_import_roots(self.library, &approved)?;
         Ok(Some(approved))
     }
 
-    fn plan_tracks(&self, items: Vec<Item>) -> Result<Vec<PlannedTrack>> {
+    fn plan_tracks(&self, items: Vec<Item>, evidence: &ScanEvidence) -> Result<Vec<PlannedTrack>> {
         let exclusions = self.library.import_exclusions()?;
         let mut destinations = HashMap::<String, PathBuf>::new();
         let mut tracks = Vec::with_capacity(items.len());
@@ -441,7 +531,23 @@ impl<'a> ImportPlanner<'a> {
 
             let digests = digest_file(&source)?;
             let content_hash = digests.blake3().to_string();
+            let fingerprint = evidence
+                .0
+                .get(&source)
+                .ok_or_else(|| Error::Import("Scan the source again before approval.".into()))?;
+            if fingerprint.identity != file_identity(&metadata)
+                || fingerprint.content_hash != content_hash
+                || fingerprint.sha256 != digests.sha256()
+            {
+                return Err(Error::Import(format!(
+                    "Source changed after scanning: {}",
+                    source.display()
+                )));
+            }
             let managed = self.library.item_exists(&destination)?;
+            if !managed {
+                self.library.require_unreserved_path(&destination)?;
+            }
             let destination_exists = destination.exists() || destination.is_symlink();
             let already_managed =
                 destination_exists && managed && hash_path(&destination)? == content_hash;
@@ -463,13 +569,7 @@ impl<'a> ImportPlanner<'a> {
             tracks.push(PlannedTrack {
                 source,
                 destination,
-                fingerprint: SourceFingerprint {
-                    size: metadata.len(),
-                    modified: metadata.modified()?,
-                    content_hash,
-                    sha256: digests.sha256().to_string(),
-                    identity: file_identity(&metadata),
-                },
+                fingerprint: fingerprint.clone(),
                 item,
                 already_managed,
             });
@@ -588,6 +688,19 @@ impl<'a> ImportExecutor<'a> {
     /// Execute one approved album atomically with respect to the database.
     #[allow(clippy::too_many_lines)]
     pub fn execute(&mut self, mut plan: ApprovedAlbumPlan) -> Result<ImportReport> {
+        if plan.action == Action::Move {
+            self.library.require_persistent()?;
+        }
+        if plan
+            .catalog
+            .as_deref()
+            .is_some_and(|path| self.library.path() != Some(path))
+        {
+            return Err(Error::Import(
+                "The import belongs to another catalog.".into(),
+            ));
+        }
+        plan.check_parents()?;
         self.validate_plan_shape(&plan)?;
         let active_tracks = plan
             .tracks
@@ -745,6 +858,9 @@ impl<'a> ImportExecutor<'a> {
             validate_item_metadata(&track.item)?;
             exclusions.check_import(&track.source)?;
             exclusions.check_import(&track.destination)?;
+            if !track.already_managed {
+                self.library.require_unreserved_path(&track.destination)?;
+            }
             if plan.action == Action::InPlace {
                 if track.source != track.destination {
                     return Err(Error::Import(
@@ -836,6 +952,7 @@ impl<'a> ImportExecutor<'a> {
         for (ordinal, track) in tracks.iter().enumerate() {
             validate_source(track)?;
             validate_destination(&plan.library_dir, &track.destination)?;
+            plan.check_parents()?;
             root.create_parent_all(&track.destination)?;
             match plan.action {
                 Action::Copy | Action::Move => {
@@ -907,6 +1024,8 @@ impl<'a> ImportExecutor<'a> {
             .set_operation_state(operation_id, "finalizing", None)?;
         for (ordinal, track) in tracks.iter().enumerate() {
             validate_destination(&plan.library_dir, &track.destination)?;
+            plan.check_parents()?;
+            validate_source(track)?;
             root.rename_noreplace(&files[ordinal].staged, &track.destination)?;
             self.library
                 .set_file_state(operation_id, ordinal, "finalized")?;
@@ -967,7 +1086,9 @@ fn validate_import_roots(library: &Library, plan: &ApprovedAlbumPlan) -> Result<
         }
     }
     if let Some(artwork) = &plan.artwork {
+        library.require_unreserved_path(&artwork.destination)?;
         if !artwork.original_already_present {
+            library.require_unreserved_path(artwork.original.path())?;
             library.require_path_root_mutation(artwork.original.path())?;
         }
         library.require_path_root_mutation(&artwork.destination)?;
@@ -1178,7 +1299,8 @@ fn scan_paths<P: ScanProgress>(
     paths: &[PathBuf],
     follow_symlinks: bool,
     progress: &P,
-) -> (Vec<Item>, Vec<ScanIssue>) {
+) -> (Vec<Item>, Vec<ScanIssue>, ScanEvidence) {
+    let mut evidence = ScanEvidence::default();
     let mut files = Vec::new();
     let mut issues = Vec::new();
     let exclusions = match library.import_exclusions() {
@@ -1188,7 +1310,7 @@ fn scan_paths<P: ScanProgress>(
                 path: library.path().unwrap_or_else(|| Path::new("")).to_owned(),
                 message: format!("cannot check journal ownership: {error}"),
             });
-            return (Vec::new(), issues);
+            return (Vec::new(), issues, evidence);
         }
     };
     let mut seen = HashSet::new();
@@ -1198,7 +1320,17 @@ fn scan_paths<P: ScanProgress>(
         .filter_map(|path| std::fs::canonicalize(path).ok())
         .collect::<HashSet<_>>();
     for path in paths {
-        for entry in WalkDir::new(path).follow_links(follow_symlinks) {
+        if !follow_symlinks && path.is_symlink() {
+            issues.push(ScanIssue {
+                path: path.clone(),
+                message: "The starting path is a symbolic link.".into(),
+            });
+            continue;
+        }
+        for entry in WalkDir::new(path)
+            .follow_root_links(follow_symlinks)
+            .follow_links(follow_symlinks)
+        {
             match entry {
                 Ok(entry) if entry.file_type().is_file() => {
                     match std::fs::canonicalize(entry.path()) {
@@ -1250,8 +1382,9 @@ fn scan_paths<P: ScanProgress>(
     let mut items = Vec::with_capacity(files.len());
     for path in files {
         progress.tick();
-        match read_tags(&path) {
-            Ok(mut item) => {
+        match scan_source(&path) {
+            Ok((mut item, fingerprint)) => {
+                evidence.0.insert(path.clone(), fingerprint);
                 item.singleton = direct_files.contains(&path)
                     || is_placeholder(&item.album)
                     || is_placeholder(item.effective_albumartist());
@@ -1264,7 +1397,32 @@ fn scan_paths<P: ScanProgress>(
         }
     }
     progress.finish(items.len());
-    (items, issues)
+    (items, issues, evidence)
+}
+
+fn scan_source(path: &Path) -> Result<(Item, SourceFingerprint)> {
+    let before = std::fs::symlink_metadata(path)?;
+    let digest = digest_file(path)?;
+    let item = read_tags(path)?;
+    let after = std::fs::symlink_metadata(path)?;
+    if !before.is_file()
+        || file_identity(&before) != file_identity(&after)
+        || digest_file(path)?.sha256() != digest.sha256()
+    {
+        return Err(Error::Import(
+            "The source changed during tag scanning.".into(),
+        ));
+    }
+    Ok((
+        item,
+        SourceFingerprint {
+            identity: file_identity(&before),
+            modified: before.modified()?,
+            size: before.len(),
+            content_hash: digest.blake3().to_owned(),
+            sha256: digest.sha256().to_owned(),
+        },
+    ))
 }
 
 fn has_audio_extension(path: &Path) -> bool {
@@ -3542,7 +3700,7 @@ mod tests {
         std::fs::create_dir(&directory)?;
         std::fs::write(directory.join("track.flac"), b"not audio")?;
 
-        let (items, issues) = scan_paths(
+        let (items, issues, _) = scan_paths(
             &Library::open_in_memory()?,
             &[directory],
             false,
@@ -3566,6 +3724,7 @@ mod tests {
         source_item.file_size = Some(metadata.len());
         source_item.mtime = crate::timestamp::file_timestamp(metadata.modified()?)?;
         let album = AlbumPlan {
+            evidence: ScanEvidence::default(),
             source_artist: "Black Sabbath".into(),
             source_album: "Paranoid".into(),
             items: vec![source_item],
@@ -3707,7 +3866,9 @@ mod tests {
         let mut planned_item = item(destination.clone(), "Track", 1);
         planned_item.file_size = Some(metadata.len());
         planned_item.mtime = crate::timestamp::file_timestamp(metadata.modified()?)?;
-        Ok(ApprovedAlbumPlan {
+        let mut plan = ApprovedAlbumPlan {
+            directories: HashMap::new(),
+            catalog: None,
             album: Some(Album {
                 id: None,
                 album: "Album".into(),
@@ -3735,7 +3896,9 @@ mod tests {
             action,
             library_dir,
             warnings: Vec::new(),
-        })
+        };
+        plan.pin_parents()?;
+        Ok(plan)
     }
 
     #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -3748,7 +3911,7 @@ mod tests {
         std::fs::write(&source, b"audio")?;
         let plan = approved_plan(&source, &temporary.path().join("library"), Action::Link)?;
         let link = plan.tracks[0].destination.clone();
-        let mut library = Library::open_in_memory()?;
+        let mut library = Library::open(&temporary.path().join("test.db"))?;
         ImportExecutor::new(&mut library).execute(plan)?;
         let removal =
             RemovalPlan::build(&library, &crate::query::Query::all(), true)?.approve(&library)?;
@@ -3784,7 +3947,7 @@ mod tests {
         let temporary = tempfile::tempdir()?;
         let source = temporary.path().join("source.flac");
         std::fs::write(&source, b"audio")?;
-        let mut library = Library::open_in_memory()?;
+        let mut library = Library::open(&temporary.path().join("test.db"))?;
         let copy = approved_plan(&source, &temporary.path().join("first"), Action::Copy)?;
         let managed = copy.tracks[0].destination.clone();
         ImportExecutor::new(&mut library).execute(copy)?;
@@ -3805,7 +3968,7 @@ mod tests {
         let plan = approved_plan(&source, &temporary.path().join("library"), Action::Copy)?;
         let track = &plan.tracks[0];
         let destination = &track.destination;
-        let mut library = Library::open_in_memory()?;
+        let mut library = Library::open(&temporary.path().join("test.db"))?;
         let file = JournalFile {
             source: source.clone(),
             staged: destination.with_extension("stage"),
@@ -3846,7 +4009,7 @@ mod tests {
             std::fs::write(&source, b"audio")?;
             let plan = approved_plan(&source, &library_dir, action)?;
             let destination = plan.tracks[0].destination.clone();
-            let mut library = Library::open_in_memory()?;
+            let mut library = Library::open(&temporary.path().join("test.db"))?;
             let report = ImportExecutor::new(&mut library).execute(plan)?;
             assert_eq!(report.imported_tracks, 1);
             assert!(destination.exists());
@@ -3869,7 +4032,7 @@ mod tests {
                 let destination_root = temporary.path().join("library");
                 std::fs::write(&source, b"generated audio")?;
                 let plan = approved_plan(&source, &destination_root, action)?;
-                let mut library = Library::open_in_memory()?;
+                let mut library = Library::open(&temporary.path().join("test.db"))?;
                 let root = library.register_root(&plan.library_dir)?;
                 library.set_root_state(root.id(), state)?;
 
@@ -3911,7 +4074,7 @@ mod tests {
             let destination_root = temporary.path().join("library");
             std::fs::write(&source, b"generated audio")?;
             let plan = approved_plan(&source, &destination_root, action)?;
-            let mut library = Library::open_in_memory()?;
+            let mut library = Library::open(&temporary.path().join("test.db"))?;
             library.register_root(&plan.library_dir)?;
             let nested = library.register_root(
                 plan.tracks[0]
@@ -3983,7 +4146,7 @@ mod tests {
         } else {
             &projection
         };
-        let mut library = Library::open_in_memory()?;
+        let mut library = Library::open(&temporary.path().join("test.db"))?;
         library.register_root(&plan.library_dir)?;
         let nested = library.register_root(
             disabled_path
@@ -4046,7 +4209,7 @@ mod tests {
             let mut plan = approved_plan(&source, &destination_root, Action::InPlace)?;
             plan.tracks[0].destination.clone_from(&source);
             plan.tracks[0].item.path.clone_from(&source);
-            let mut library = Library::open_in_memory()?;
+            let mut library = Library::open(&temporary.path().join("test.db"))?;
             let root = library.register_root(&plan.library_dir)?;
             library.set_root_state(root.id(), state)?;
 
@@ -4076,7 +4239,7 @@ mod tests {
             let destination_root = temporary.path().join("library");
             std::fs::write(&source, b"generated audio")?;
             let plan = approved_plan(&source, &destination_root, Action::Move)?;
-            let mut library = Library::open_in_memory()?;
+            let mut library = Library::open(&temporary.path().join("test.db"))?;
             let root = library.register_root(&source_root)?;
             library.set_root_state(root.id(), state)?;
 
@@ -4120,7 +4283,7 @@ mod tests {
             std::fs::write(&source, b"unowned source bytes")?;
             let plan = approved_plan(&source, &library_dir, Action::Copy)?;
             let destination = plan.tracks[0].destination.clone();
-            let mut library = Library::open_in_memory()?;
+            let mut library = Library::open(&temporary.path().join("test.db"))?;
             let (result, hits) = match failure {
                 None => crate::failpoints::run_recording(|| {
                     ImportExecutor::new(&mut library).execute(plan)
@@ -4206,7 +4369,7 @@ mod tests {
         std::fs::rename(&source, &original)?;
         std::fs::write(&source, b"audio")?;
 
-        let mut library = Library::open_in_memory()?;
+        let mut library = Library::open(&temporary.path().join("test.db"))?;
         assert!(ImportExecutor::new(&mut library).execute(plan).is_err());
         assert_eq!(std::fs::read(source)?, b"audio");
         assert_eq!(std::fs::read(original)?, b"audio");
@@ -4227,7 +4390,7 @@ mod tests {
             })?,
         )?;
         std::fs::write(&destination, b"collision")?;
-        let mut library = Library::open_in_memory()?;
+        let mut library = Library::open(&temporary.path().join("test.db"))?;
         assert!(ImportExecutor::new(&mut library).execute(plan).is_err());
         let mut value = String::new();
         std::fs::File::open(destination)?.read_to_string(&mut value)?;
@@ -4245,7 +4408,7 @@ mod tests {
         let mut plan = approved_plan(&source, &library_dir, Action::Copy)?;
         let destination = plan.tracks[0].destination.clone();
         plan.tracks[0].item.length = f64::NAN;
-        let mut library = Library::open_in_memory()?;
+        let mut library = Library::open(&temporary.path().join("test.db"))?;
 
         assert!(ImportExecutor::new(&mut library).execute(plan).is_err());
         assert!(!destination.exists());
@@ -4263,13 +4426,70 @@ mod tests {
         let outside = temporary.path().join("outside.flac");
         plan.tracks[0].item.path = outside.clone();
         let destination = plan.tracks[0].destination.clone();
-        let mut library = Library::open_in_memory()?;
+        let mut library = Library::open(&temporary.path().join("test.db"))?;
 
         assert!(ImportExecutor::new(&mut library).execute(plan).is_err());
 
         assert!(!destination.exists());
         assert!(!outside.exists());
         assert!(library.query_items(&crate::query::Query::all())?.is_empty());
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn audit_memory_move_keeps_the_source() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let source = dir.path().join("track.flac");
+        std::fs::write(&source, b"audio")?;
+        let plan = approved_plan(&source, &dir.path().join("out"), Action::Move)?;
+        let mut library = Library::open_in_memory()?;
+        assert!(ImportExecutor::new(&mut library).execute(plan).is_err());
+        assert!(source.exists());
+        assert!(!dir.path().join("out").exists());
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn audit_copy_preserves_private_access() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir()?;
+        let source = dir.path().join("track.flac");
+        std::fs::write(&source, b"audio")?;
+        std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o600))?;
+        let file = std::fs::File::open(&source)?;
+        rustix::fs::fsetxattr(
+            &file,
+            "user.scratch",
+            b"private",
+            rustix::fs::XattrFlags::empty(),
+        )
+        .map_err(std::io::Error::from)?;
+        let plan = approved_plan(&source, &dir.path().join("out"), Action::Copy)?;
+        let dest = plan.tracks[0].destination.clone();
+        let mut library = Library::open(&dir.path().join("test.db"))?;
+        ImportExecutor::new(&mut library).execute(plan)?;
+        let copy = std::fs::File::open(dest)?;
+        assert_eq!(copy.metadata()?.permissions().mode() & 0o777, 0o600);
+        let mut buf = [0; 7];
+        rustix::fs::fgetxattr(&copy, "user.scratch", &mut buf[..]).map_err(std::io::Error::from)?;
+        assert_eq!(&buf, b"private");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn audit_scan_rejects_starting_link() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let source = dir.path().join("music");
+        let link = dir.path().join("link");
+        std::fs::create_dir(&source)?;
+        std::fs::copy("tests/fixtures/formats/flac.flac", source.join("a.flac"))?;
+        std::os::unix::fs::symlink(source, &link)?;
+        let lib = Library::open_in_memory()?;
+        let (items, _, _) = scan_paths(&lib, &[link], false, &NoProgress);
+        assert!(items.is_empty());
         Ok(())
     }
 }

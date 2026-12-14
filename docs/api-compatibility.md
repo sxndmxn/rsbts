@@ -5,6 +5,14 @@ intentional breaking API changes, but patch releases preserve the documented
 public API and machine-output contracts. Every intentional break requires a
 minor version bump, a changelog entry, and a migration note.
 
+## Migration from 0.5 to 0.6
+
+Use `ImportPlanner` to scan and approve files. A serialized preview cannot authorize file changes.
+Use the read-only accessors on `ApprovedAlbumPlan` to inspect the approved fields.
+Build tag plans with `TagWritePlan::build`. Open a persistent library for destructive execution.
+Use `verify_selected` with adoption disabled to refresh existing assets.
+The `verify_items` method permits explicit adoption of the selection.
+
 ## Migration from 0.4 to 0.5
 
 The Rust API now uses `rsbts::Timestamp`, which exports `jiff::Timestamp`.

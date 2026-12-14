@@ -390,9 +390,14 @@ pub async fn run(
         Commands::Fixity { action } => {
             fixity_command(&library, &action, output).map_err(Into::into)
         }
-        Commands::Verify { query } => {
-            verify(&mut library, &config.library.directory, &query, output).map_err(Into::into)
-        }
+        Commands::Verify { query, adopt } => verify(
+            &mut library,
+            &config.library.directory,
+            &query,
+            output,
+            adopt,
+        )
+        .map_err(Into::into),
         Commands::Update { query, dry_run } => update(&library, &query, dry_run, output, streams),
         Commands::Write {
             query,
@@ -503,7 +508,7 @@ fn preflight(command: &Commands) -> Result<()> {
         Commands::Stats { query } => {
             Query::parse_args(query)?;
         }
-        Commands::Update { query, .. } | Commands::Verify { query } => {
+        Commands::Update { query, .. } | Commands::Verify { query, .. } => {
             parse_query(query)?;
         }
         Commands::Remove { query, .. } => {
@@ -1147,7 +1152,7 @@ fn print_candidate_changes(
 
 fn print_approved(plan: &ApprovedAlbumPlan, streams: &mut Streams<'_>) -> CliResult<()> {
     outln!(streams, "  Planned destinations:");
-    for track in &plan.tracks {
+    for track in plan.tracks() {
         outln!(
             streams,
             "    {} -> {}{}",
@@ -1160,7 +1165,7 @@ fn print_approved(plan: &ApprovedAlbumPlan, streams: &mut Streams<'_>) -> CliRes
             }
         );
     }
-    if let Some(artwork) = &plan.artwork {
+    if let Some(artwork) = plan.artwork() {
         outln!(
             streams,
             "    cover art -> {}",
@@ -1669,9 +1674,10 @@ fn verify(
     root: &std::path::Path,
     query: &[String],
     output: OutputFormat,
+    adopt: bool,
 ) -> Result<Outcome> {
     let query = parse_query(query)?;
-    let report = library.verify_items(&query, root)?;
+    let report = library.verify_selected(&query, root, adopt)?;
     if output == OutputFormat::Text {
         println!("Verified {} asset(s)", report.verified);
         for (item_id, path, detail) in &report.skipped {
@@ -1716,7 +1722,23 @@ fn write_tags(
     } else {
         require_selection(raw_query, "write")?
     };
-    let plan = TagWritePlan::build(library, &query)?;
+    let plan = match TagWritePlan::build(library, &query) {
+        Ok(plan) => plan,
+        Err(error) if !dry_run && output != OutputFormat::Text => {
+            if output == OutputFormat::Jsonl {
+                emit(
+                    output,
+                    &serde_json::json!({"operation":"write","files":[],"blocked":true}),
+                )?;
+            }
+            emit(
+                output,
+                &serde_json::json!({"operation":"write","written":0,"failures":[{"error":error.to_string()}]}),
+            )?;
+            return Ok(Outcome::Partial);
+        }
+        Err(error) => return Err(error.into()),
+    };
     let preview = serde_json::json!({
         "operation": "write",
         "files": plan.files.iter().map(|file| &file.item.path).collect::<Vec<_>>(),
@@ -2971,6 +2993,7 @@ mod tests {
             extended: ExtendedMetadata::default(),
         };
         Ok(AlbumPlan {
+            evidence: rsbts::import::ScanEvidence::default(),
             source_artist: "Artist".into(),
             source_album: "Album".into(),
             items: vec![item],

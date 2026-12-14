@@ -278,6 +278,7 @@ impl<'a> PurgeExecutor<'a> {
     }
 
     pub fn execute(&mut self, plan: &PurgePlan) -> Result<PurgeReport> {
+        self.library.require_persistent()?;
         let plan_id = plan.plan_id.as_ref().ok_or_else(|| {
             Error::Operation("purge plan requires explicit durable approval".into())
         })?;
@@ -500,6 +501,9 @@ impl<'a> RemovalExecutor<'a> {
         reason = "removal keeps its ordered approval, quarantine, database-commit, and recovery protocol visible"
     )]
     pub fn execute(&mut self, plan: RemovalPlan) -> Result<RemovalReport> {
+        if plan.delete_files {
+            self.library.require_persistent()?;
+        }
         let plan_id = plan
             .plan_id
             .as_ref()
@@ -1052,7 +1056,7 @@ mod tests {
         artwork: Option<&Path>,
         original: Option<&crate::artwork::ArtworkAssetMetadata>,
     ) -> Result<Library> {
-        let mut library = Library::open_in_memory()?;
+        let mut library = Library::open(&path.with_extension("test.db"))?;
         let operation = library.create_operation(OperationKind::ImportCopy, &[])?;
         let album = Album {
             id: None,
@@ -1516,7 +1520,13 @@ mod tests {
         assert!(result.is_err(), "deleted files after approval changed");
         for _ in 0..2 {
             assert_eq!(library.recover_pending()?.unresolved.len(), 1);
-            assert_eq!(std::fs::read_dir(temporary.path())?.count(), 2);
+            assert_eq!(
+                std::fs::read_dir(temporary.path())?
+                    .filter_map(std::result::Result::ok)
+                    .filter(|e| e.file_name().to_string_lossy().contains(".delete"))
+                    .count(),
+                2
+            );
         }
         Ok(())
     }
@@ -1925,7 +1935,7 @@ mod tests {
         std::fs::write(&target, b"audio")?;
         std::os::unix::fs::symlink(&target, &retained)?;
         let identity = file_identity(&std::fs::symlink_metadata(&retained)?);
-        let mut library = Library::open_in_memory()?;
+        let mut library = Library::open(&temporary.path().join("test.db"))?;
         let operation = library.create_operation(
             OperationKind::RemoveDelete,
             &[JournalFile {
@@ -1967,7 +1977,7 @@ mod tests {
         let artwork = temporary.path().join("cover.jpg");
         std::fs::write(&track, b"audio")?;
         std::fs::write(&artwork, b"artwork")?;
-        let mut library = Library::open_in_memory()?;
+        let mut library = Library::open(&temporary.path().join("test.db"))?;
         let operation = library.create_operation(OperationKind::ImportCopy, &[])?;
         let album = Album {
             id: None,

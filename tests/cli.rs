@@ -1038,7 +1038,7 @@ fn machine_output_is_parseable_and_projection_previews_are_read_only(
         ],
     )?;
     drop(connection);
-    assert_success(&run(&config_path, &["verify"])?);
+    assert_success(&run(&config_path, &["verify", "--adopt"])?);
 
     let connection = Connection::open(&database_path)?;
     let (item_id, asset_id): (i64, String) = connection.query_row(
@@ -1200,7 +1200,7 @@ fn disposable_cli_workflow_is_atomic_and_confirmation_safe(
     assert!(String::from_utf8_lossy(&output.stdout).contains("Tracks: 0"));
 
     let track_path = temporary.path().join("disposable-track.flac");
-    std::fs::write(&track_path, b"synthetic test bytes")?;
+    std::fs::copy("tests/fixtures/formats/flac.flac", &track_path)?;
     let connection = Connection::open(&database_path)?;
     connection.execute(
         "INSERT INTO albums (album, albumartist, year, added)
@@ -1227,7 +1227,7 @@ fn disposable_cli_workflow_is_atomic_and_confirmation_safe(
     assert_eq!(output.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&output.stdout).contains("Missing managed asset"));
 
-    let output = run(&config_path, &["verify", "artist:=Test Artist"])?;
+    let output = run(&config_path, &["verify", "--adopt", "artist:=Test Artist"])?;
     assert_success(&output);
     assert!(String::from_utf8_lossy(&output.stdout).contains("Verified 1 asset(s)"));
 
@@ -1460,7 +1460,7 @@ fn native_tag_aliases_and_unknown_values_survive_cli_update_and_write(
         } else {
             assert_eq!(item.extended.composers, [] as [String; 0]);
         }
-        assert_success(&run(&config, &["verify"])?);
+        assert_success(&run(&config, &["verify", "--adopt"])?);
         assert_success(&run(
             &config,
             &["modify", "--yes", "title:=Track", "genre=Test Genre"],
@@ -1499,7 +1499,7 @@ fn native_tag_aliases_and_unknown_values_survive_cli_update_and_write(
                 .is_some_and(|message| message.contains("conflicting values")));
             assert_eq!(std::fs::read(&database)?, database_before);
             std::fs::write(&path, original)?;
-            assert_success(&run(&config, &["verify"])?);
+            assert_success(&run(&config, &["verify", "--adopt"])?);
         }
         assert_success(&run(&config, &["rm", "--delete", "--yes", "title:=Track"])?);
         assert!(!path.exists());
@@ -1547,5 +1547,27 @@ fn import_reports_invalid_utf8_paths_without_writing() -> Result<(), Box<dyn std
         assert!(!temporary.path().join("library.db").exists());
         assert!(!temporary.path().join("organized").exists());
     }
+    Ok(())
+}
+
+#[test]
+fn migration_does_not_claim_a_replacement() -> Result<(), Box<dyn std::error::Error>> {
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("track.flac");
+    std::fs::copy("tests/fixtures/formats/flac.flac", &path)?;
+    let item = rsbts::tags::read_tags(&path)?;
+    std::fs::write(&path, b"private note")?;
+    let mut lib = rsbts::db::Library::open(&tmp.path().join("test.db"))?;
+    lib.import_migrated_groups(&[(None, vec![item])])?;
+    let query = rsbts::query::Query::all();
+    assert!(rsbts::remove::RemovalPlan::build(&lib, &query, true).is_err());
+    assert_eq!(lib.verify_items(&query, tmp.path())?.verified, 0);
+    assert_eq!(std::fs::read(&path)?, b"private note");
+    std::fs::remove_file(&path)?;
+    assert_eq!(lib.verify_items(&query, tmp.path())?.verified, 0);
+    std::fs::copy("tests/fixtures/formats/flac.flac", &path)?;
+    assert_eq!(lib.verify_selected(&query, tmp.path(), false)?.verified, 0);
+    assert_eq!(lib.verify_items(&query, tmp.path())?.verified, 1);
+    assert!(rsbts::remove::RemovalPlan::build(&lib, &query, true).is_ok());
     Ok(())
 }

@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.6.0 (unreleased)
+
+Import approvals now protect the action, source evidence, and destination directories.
+Tag plans check the catalog and asset identity. Legacy file adoption requires an explicit decision.
+See [the migration guide](docs/api-compatibility.md).
+
+
 All notable changes are documented here. The project follows semantic
 versioning, with pre-1.0 minor releases allowed to contain documented API
 breaks.

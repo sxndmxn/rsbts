@@ -127,6 +127,9 @@ enum Commands {
 
     /// Calculate and store persistent fixity for selected catalog items
     Verify {
+        /// Claim selected legacy files after you confirm ownership
+        #[arg(long)]
+        adopt: bool,
         /// Query to filter items; omit to verify the complete catalog
         query: Vec<String>,
     },
