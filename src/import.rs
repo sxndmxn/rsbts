@@ -5,9 +5,6 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-#[cfg(not(unix))]
-use std::fs::OpenOptions;
-
 use indicatif::{ProgressBar, ProgressStyle};
 use jiff::Timestamp;
 use num_traits::ToPrimitive;

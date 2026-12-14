@@ -10,7 +10,7 @@ use serde_json::json;
 use crate::asset::{digest_reader, FileDigests};
 use crate::db::{file_identity, file_object_identity, JournalFile, Library, OperationKind};
 use crate::failpoints;
-use crate::fsops::AnchoredRoot;
+use crate::fsops::{AnchoredRoot, ReadRoot};
 use crate::media::{decoded_audio_essence_hash_from_file, probe_media_from_file, MediaDescriptor};
 use crate::operations::{DurablePlan, PlanId, PlanKind, PlanState};
 use crate::tags::{
@@ -85,7 +85,7 @@ impl Library {
         self.build_tag_projection(item_id, tags, profile, true, false)
     }
 
-    /// Run the exact projection validation without persisting plan state.
+    /// Validate the file and proposed tags without authorizing a write.
     pub fn preview_tag_projection(
         &self,
         item_id: i64,
@@ -151,7 +151,12 @@ impl Library {
         }
         self.require_asset_root_mutation(&asset_id)?;
         let parent = anchored_parent(&path)?;
-        let root = AnchoredRoot::open(parent)?;
+        // Only a preview may use the portable read fallback.
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        if persist {
+            AnchoredRoot::open(parent)?;
+        }
+        let root = ReadRoot::open(parent)?;
         let metadata = root.entry_metadata(&path)?;
         if !metadata.is_file() || metadata.file_type().is_symlink() {
             return Err(Error::Operation(

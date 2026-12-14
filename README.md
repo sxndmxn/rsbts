@@ -551,6 +551,7 @@ Removal lists each file, including album artwork. A file access error stops the 
 A closed output pipe during a mutation returns a failure. Earlier completed albums remain committed.
 An update preview flags changes outside the displayed fields.
 `write` lists each field change, including deletions.
+Tag previews can read verified files on macOS and Windows. Actual writes still require safe filesystem support.
 JSON listings stream one row at a time. A successful listing contains one complete array.
 Discard incomplete output when the process fails.
 Previews refuse databases in write-ahead logging (WAL) mode to prevent changes to companion files.
