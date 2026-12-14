@@ -1266,11 +1266,15 @@ fn list(
     let limit = list_limit(limit)?;
     let query = Query::parse_args(arguments)?;
     let template = format.map(DisplayTemplate::parse).transpose()?;
+    let mut writer = io::BufWriter::new(io::stdout());
+    let mut first = true;
+    if output == OutputFormat::Json {
+        writer.write_all(b"[").map_err(Error::Stdout)?;
+    }
     if album {
-        let mut json_albums = Vec::new();
         library.visit_albums(&query, limit, |album| {
             if output == OutputFormat::Json {
-                json_albums.push(album);
+                write_json_row(&mut writer, &mut first, &album)?;
             } else if output == OutputFormat::Jsonl {
                 emit(output, &album)?;
             } else if path {
@@ -1299,14 +1303,10 @@ fn list(
             }
             Ok(())
         })?;
-        if output == OutputFormat::Json {
-            emit(output, &json_albums)?;
-        }
     } else {
-        let mut json_items = Vec::new();
         library.visit_items(&query, limit, |item| {
             if output == OutputFormat::Json {
-                json_items.push(item);
+                write_json_row(&mut writer, &mut first, &item)?;
             } else if output == OutputFormat::Jsonl {
                 emit(output, &item)?;
             } else if path {
@@ -1324,11 +1324,27 @@ fn list(
             }
             Ok(())
         })?;
-        if output == OutputFormat::Json {
-            emit(output, &json_items)?;
-        }
+    }
+    if output == OutputFormat::Json {
+        writer
+            .write_all(b"]\n")
+            .and_then(|()| writer.flush())
+            .map_err(Error::Stdout)?;
     }
     Ok(Outcome::Success)
+}
+
+fn write_json_row(
+    writer: &mut impl Write,
+    first: &mut bool,
+    value: &impl serde::Serialize,
+) -> Result<()> {
+    let bytes = serde_json::to_vec(value)?;
+    if !*first {
+        writer.write_all(b",").map_err(Error::Stdout)?;
+    }
+    *first = false;
+    writer.write_all(&bytes).map_err(Error::Stdout)
 }
 
 fn stats(

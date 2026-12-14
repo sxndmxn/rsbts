@@ -24,7 +24,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         tempfile::tempdir()?
     };
     let database = temporary.path().join("library.db");
-    build_dataset(&database, track_count)?;
+    let build_start = Instant::now();
+    let ownership_insert = build_dataset(&database, track_count)?;
+    let build = build_start.elapsed();
 
     let open = samples(SAMPLE_COUNT, || {
         let library = Library::open_read_only(&database)?;
@@ -49,7 +51,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     drop(library);
     let dry_run_rss = child_dry_run_rss(&database)?;
 
+    let library = Library::open(&database)?;
+    let audit_start = Instant::now();
+    let audit = library.audit()?;
+    let audit_duration = audit_start.elapsed();
+    // No media exists. Each track and each managed asset must report a missing file.
+    let expected_issues = 2 * track_count + 2 * track_count.div_ceil(100);
+    let issues = audit.issues().len() as u64 + audit.omitted();
+    if issues != expected_issues {
+        return Err(format!(
+            "expected {expected_issues} missing files but found {issues} audit issues"
+        )
+        .into());
+    }
     let report = serde_json::json!({
+        "build_ms":milliseconds(build),
+        "ownership_insert_ms":milliseconds(ownership_insert),
+        "quick_audit_ms":milliseconds(audit_duration),
+        "quick_audit_issues":issues,
         "schema": "rsbts-scale-benchmark-v1",
         "tracks": track_count,
         "albums": track_count.div_ceil(100),
@@ -76,7 +95,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 fn build_dataset(
     database: &std::path::Path,
     track_count: u64,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<Duration, Box<dyn std::error::Error>> {
     drop(Library::open(database)?);
     let mut connection = Connection::open(database)?;
     connection.execute_batch(
@@ -84,6 +103,8 @@ fn build_dataset(
          PRAGMA temp_store = MEMORY;
          PRAGMA cache_size = -65536;",
     )?;
+    let root = database.with_extension("absent");
+    let root = root.to_str().ok_or("invalid benchmark root")?;
     let transaction = connection.transaction()?;
     {
         let album_count = track_count.div_ceil(100);
@@ -111,7 +132,7 @@ fn build_dataset(
             items.execute(params![
                 index,
                 album_id,
-                format!("/benchmark/{album_id:07}/{index:09}.flac"),
+                format!("{root}/{album_id:07}/{index:09}.flac"),
                 format!("Track {index:09}"),
                 format!("Artist {:05}", album_id % 10_000),
                 format!("Album {album_id:07}"),
@@ -119,9 +140,30 @@ fn build_dataset(
             ])?;
         }
     }
+    let start = Instant::now();
+    transaction.execute(
+        "INSERT INTO library_roots(id,path,state,capabilities_json,created_at,updated_at)
+        VALUES ('benchmark',?1,'online','{}',datetime('now'),datetime('now'))",
+        [root],
+    )?;
+    transaction.execute_batch(
+        "INSERT INTO assets(id,root_id,relative_path,absolute_path,role,managed,verification_state,first_seen_at)
+         SELECT printf('audio-%09d',id),'benchmark',printf('%07d/%09d.flac',album_id,id),path,'audio',1,'verified',added FROM items;
+         INSERT INTO item_assets(item_id,asset_id) SELECT id,printf('audio-%09d',id) FROM items;
+         INSERT INTO assets(id,root_id,relative_path,absolute_path,role,managed,verification_state,first_seen_at)
+         SELECT printf('%s-%07d',kind,albums.id),r.id,printf('%07d/%s.jpg',albums.id,kind),
+                r.path||printf('/%07d/%s.jpg',albums.id,kind),kind,1,'verified',albums.added
+         FROM albums CROSS JOIN (SELECT 'front' AS kind UNION ALL SELECT 'original') CROSS JOIN library_roots r
+         WHERE r.id='benchmark';
+         INSERT INTO album_assets(album_id,asset_id,relationship)
+         SELECT id,printf('front-%07d',id),'front' FROM albums;
+         INSERT INTO asset_relationships(parent_asset_id,child_asset_id,relationship)
+         SELECT printf('front-%07d',id),printf('original-%07d',id),'original' FROM albums;"
+    )?;
+    let ownership_insert = start.elapsed();
     transaction.commit()?;
     connection.execute_batch("PRAGMA optimize; ANALYZE;")?;
-    Ok(())
+    Ok(ownership_insert)
 }
 
 fn samples(

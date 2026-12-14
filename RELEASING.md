@@ -3,6 +3,11 @@
 Releases are built from an annotated `vX.Y.Z` tag by the pinned GitHub Actions
 workflow. Do not publish from an uncommitted workstation tree.
 
+The release build and strict quality checks use Rust 1.100.1.
+The minimum compiler remains Rust 1.89.
+Check the [audit status and dependency reviews](docs/audit-remediation.md) before release.
+Keep the release on hold until the complete audit and release checks pass.
+
 1. Confirm the version in `Cargo.toml` and `Cargo.lock`, move release notes from
    `Unreleased` into the dated changelog section, and review the public API
    report against the previous tag.
@@ -13,6 +18,9 @@ workflow. Do not publish from an uncommitted workstation tree.
    cargo clippy --locked --all-targets --all-features -- -D warnings
    cargo test --locked --all-targets
    RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps
+   cargo audit --file Cargo.lock
+   cargo audit --no-fetch --file benchmarks/Cargo.lock
+   cargo audit --no-fetch --file fuzz/Cargo.lock
    cargo deny --locked check
    cargo deny --locked --manifest-path benchmarks/Cargo.toml --config deny.toml check
    fuzz_policy=$(mktemp)

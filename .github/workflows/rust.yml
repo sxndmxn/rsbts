@@ -23,6 +23,11 @@ jobs:
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           fetch-depth: 0
+      - name: Select the release compiler
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal --component clippy,rustfmt
+          rustup default 1.100.1
+          rustc --version --verbose
       - name: Check formatting
         run: cargo fmt --all -- --check
       - name: Run strict Clippy
@@ -48,6 +53,20 @@ jobs:
       - name: Check public API compatibility
         if: github.event_name == 'pull_request'
         run: cargo semver-checks --baseline-rev origin/${{ github.base_ref }}
+
+  advisories:
+    name: Audit all lockfiles
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Check out reviewed source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Check the application and helper packages
+        run: |
+          cargo install --locked cargo-audit --version 0.23.0
+          cargo audit --file Cargo.lock
+          cargo audit --no-fetch --file benchmarks/Cargo.lock
+          cargo audit --no-fetch --file fuzz/Cargo.lock
 
   test:
     name: build (${{ matrix.os }})

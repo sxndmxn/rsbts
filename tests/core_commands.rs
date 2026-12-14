@@ -76,6 +76,35 @@ fn ids(config: &Path, arguments: &[&str]) -> Result<Vec<i64>, Box<dyn std::error
 }
 
 #[test]
+fn streaming_json_and_lines_have_identical_rows() -> TestResult {
+    let temporary = tempfile::tempdir()?;
+    let config = fixture(temporary.path())?;
+    for args in [
+        vec!["ls"],
+        vec!["ls", "-a"],
+        vec!["ls", "title:=absent"],
+        vec!["ls", "--limit", "1"],
+    ] {
+        let invoke = |format: &str| {
+            let mut command = vec!["--output", format];
+            command.extend_from_slice(&args);
+            run(&config, &command)
+        };
+        let json = invoke("json")?;
+        let lines = invoke("jsonl")?;
+        successful(&json);
+        successful(&lines);
+        let rows: Vec<serde_json::Value> = serde_json::from_slice(&json.stdout)?;
+        let records = std::str::from_utf8(&lines.stdout)?
+            .lines()
+            .map(serde_json::from_str::<serde_json::Value>)
+            .collect::<Result<Vec<_>, _>>()?;
+        assert_eq!(rows, records);
+    }
+    Ok(())
+}
+
+#[test]
 fn list_preserves_shell_phrases_and_combines_separate_filters() -> TestResult {
     let temporary = tempfile::tempdir()?;
     let config = fixture(temporary.path())?;

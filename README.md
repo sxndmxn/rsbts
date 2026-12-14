@@ -538,6 +538,11 @@ On Unix, staged copies start with owner access only. Published copies retain at 
 Linux and Android copies preserve `user.*` attributes.
 The operation stops if required attributes cannot transfer. The source stays in place.
 
+If an editor changes a file during tag publication, the command stops.
+The journal identifies the conflict. Recovery preserves the edited file and the staged rewrite.
+Compare both versions. Move the staged rewrite outside the library for review.
+Run recovery again after you confirm that the edited file remains at its original path.
+
 ## Command safety
 
 A mutation requires a nonempty filter value or a range with at least one bound.
@@ -545,5 +550,8 @@ Import checks all proposed destinations before it asks for final approval.
 Removal lists each file, including album artwork. A file access error stops the selection.
 A closed output pipe during a mutation returns a failure. Earlier completed albums remain committed.
 An update preview flags changes outside the displayed fields.
+`write` lists each field change, including deletions.
+JSON listings stream one row at a time. A successful listing contains one complete array.
+Discard incomplete output when the process fails.
 Previews refuse databases in write-ahead logging (WAL) mode to prevent changes to companion files.
 Use a consistent backup in DELETE journal mode for these previews.

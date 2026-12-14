@@ -1,17 +1,22 @@
 # Changelog
 
-## 0.6.0 (unreleased)
-
-Import approvals now protect the action, source evidence, and destination directories.
-Tag plans check the catalog and asset identity. Legacy file adoption requires an explicit decision.
-See [the migration guide](docs/api-compatibility.md).
-
-
 All notable changes are documented here. The project follows semantic
 versioning, with pre-1.0 minor releases allowed to contain documented API
 breaks.
 
 ## [Unreleased]
+
+### Changes for 0.6
+
+Import approvals protect the action, source evidence, and destination directories.
+Tag plans check the catalog and asset identity. Legacy file adoption requires an explicit decision.
+See [the migration guide](docs/api-compatibility.md).
+
+Schema version 11 records the asset revision and verified paths.
+Backup restoration now checks the full inventory. Album matching keeps separate editions and provider evidence.
+Provider requests share a deadline. Artwork follows the selected release.
+JSON listings stream rows. The three lockfiles update Rustls and WebPKI.
+See [the audit results](docs/audit-remediation.md).
 
 ### File safety and validation
 
