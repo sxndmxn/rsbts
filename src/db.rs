@@ -94,11 +94,6 @@ pub enum AuditIssue {
         item_id: i64,
         path: PathBuf,
     },
-    RetainedFileOwnershipConflict {
-        path: PathBuf,
-        asset_id: String,
-        operation_id: String,
-    },
     UnverifiedAsset {
         asset_id: String,
         path: PathBuf,
@@ -145,6 +140,11 @@ pub enum AuditIssue {
     AudioEssenceMismatch {
         asset_id: String,
         path: PathBuf,
+    },
+    RetainedFileOwnershipConflict {
+        path: PathBuf,
+        asset_id: String,
+        operation_id: String,
     },
 }
 
