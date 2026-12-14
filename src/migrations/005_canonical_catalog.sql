@@ -271,13 +271,11 @@ SELECT
 FROM albums;
 
 INSERT INTO media (id, release_id, position, track_count)
-SELECT
-    printf('40000000-0000-0000-0000-%012x', albums.id),
-    printf('30000000-0000-0000-0000-%012x', albums.id),
-    1,
-    COUNT(items.id)
+SELECT printf('40000000-0000-0000-0000-%012x', row_number() OVER (ORDER BY albums.id, COALESCE(items.disc,1))),
+       printf('30000000-0000-0000-0000-%012x', albums.id),
+       COALESCE(items.disc,1), COUNT(items.id)
 FROM albums LEFT JOIN items ON items.album_id = albums.id
-GROUP BY albums.id;
+GROUP BY albums.id, COALESCE(items.disc,1);
 
 INSERT INTO recordings (id, title, duration_ms, created_at, updated_at)
 SELECT
@@ -288,23 +286,31 @@ SELECT
     added
 FROM items;
 
+WITH numbered AS (
+    SELECT items.*,
+        row_number() OVER (PARTITION BY album_id, COALESCE(disc,1), track ORDER BY id) AS occurrence,
+        COALESCE(max(track) OVER (PARTITION BY album_id, COALESCE(disc,1)),0) AS last_track
+    FROM items WHERE album_id IS NOT NULL
+)
 INSERT INTO release_tracks
     (id, medium_id, recording_id, position, printed_position, title, length_ms)
 SELECT
     printf('60000000-0000-0000-0000-%012x', items.id),
-    printf('40000000-0000-0000-0000-%012x', items.album_id),
+    media.id,
     printf('50000000-0000-0000-0000-%012x', items.id),
-    COALESCE(items.track, items.id),
+    CASE WHEN items.track > 0 AND items.occurrence=1 THEN items.track
+         ELSE items.last_track + row_number() OVER (PARTITION BY media.id ORDER BY items.id) END,
     CASE WHEN items.track IS NULL THEN NULL ELSE CAST(items.track AS TEXT) END,
     items.title,
     CAST(round(items.length * 1000.0) AS INTEGER)
-FROM items;
+FROM numbered items JOIN media ON media.release_id=printf('30000000-0000-0000-0000-%012x', items.album_id)
+ AND media.position=COALESCE(items.disc,1) WHERE items.album_id IS NOT NULL;
 
 UPDATE albums
 SET canonical_release_id = printf('30000000-0000-0000-0000-%012x', id);
 
 UPDATE items
-SET release_track_id = printf('60000000-0000-0000-0000-%012x', id),
+SET release_track_id = CASE WHEN album_id IS NOT NULL THEN printf('60000000-0000-0000-0000-%012x', id) END,
     recording_id = printf('50000000-0000-0000-0000-%012x', id);
 
 INSERT OR IGNORE INTO external_ids

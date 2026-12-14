@@ -28,6 +28,14 @@ fn run(config: &Path, arguments: &[&str]) -> Result<Output, Box<dyn std::error::
     Ok(output)
 }
 
+fn release_id(name: &str) -> &'static str {
+    match name {
+        "Conflict" => "550e8400-e29b-41d4-a716-446655440011",
+        "Missing" => "550e8400-e29b-41d4-a716-446655440012",
+        _ => RELEASE_ID,
+    }
+}
+
 fn write_track(
     path: &Path,
     album: &str,
@@ -61,16 +69,19 @@ fn write_track(
         ("REPLAYGAIN_TRACK_PEAK", "0.9"),
         ("COMPOSER", "Track Composer"),
         ("WORK", "Track Work"),
-        ("MUSICBRAINZ_ALBUMID", RELEASE_ID),
+        ("MUSICBRAINZ_ALBUMID", release_id(album)),
         ("MUSICBRAINZ_RELEASEGROUPID", RELEASE_GROUP_ID),
         ("MUSICBRAINZ_ALBUMARTISTID", ALBUM_ARTIST_ID),
-        ("MUSICBRAINZ_TRACKID", TRACK_ID),
         ("MUSICBRAINZ_RELEASETRACKID", TRACK_ID),
         ("MUSICBRAINZ_ARTISTID", TRACK_ID),
         ("MUSICBRAINZ_WORKID", TRACK_ID),
     ] {
         tags.insert(key.into(), value.into());
     }
+    tags.insert(
+        "MUSICBRAINZ_TRACKID".into(),
+        format!("550e8400-e29b-41d4-a716-44665544010{disc}"),
+    );
     tags.insert("TITLE".into(), format!("Track {disc}"));
     tags.insert("DISCNUMBER".into(), disc.to_string());
     tags.push("LABEL".into(), "Second Label".into());
@@ -101,7 +112,7 @@ fn assert_album_scope(album: &Album) {
     assert_eq!(metadata.composers, [] as [std::string::String; 0]);
     assert_eq!(metadata.external_ids.len(), 3);
     for (kind, value) in [
-        ("release", RELEASE_ID),
+        ("release", release_id(&album.album)),
         ("release-group", RELEASE_GROUP_ID),
         ("album-artist", ALBUM_ARTIST_ID),
     ] {

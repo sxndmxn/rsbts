@@ -196,6 +196,11 @@ impl Library {
         let audio_essence =
             decoded_audio_essence_hash_from_file(root.open_file(&audio_path)?, &audio_path)?;
         let before = read_tag_snapshot_from_file(root.open_file(&audio_path)?)?;
+        if before.ambiguous_cover() {
+            return Err(Error::Artwork(
+                "Multiple MP4 pictures have no cover role. Select one outside this command.".into(),
+            ));
+        }
         let original = original_artwork_asset_id
             .map(|id| self.load_original_artwork(id))
             .transpose()?;

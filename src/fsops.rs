@@ -657,6 +657,36 @@ fn io_error(error: rustix::io::Errno) -> std::io::Error {
     std::io::Error::from_raw_os_error(error.raw_os_error())
 }
 
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn preserve_access(input: &std::fs::File, output: &std::fs::File) -> Result<()> {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+    let source = input.metadata()?;
+    if source.uid() != output.metadata()?.uid() {
+        return Err(Error::Root("Cannot preserve the file owner.".into()));
+    }
+    {
+        use rustix::fs::{fgetxattr, flistxattr, fsetxattr, XattrFlags};
+        use std::os::unix::ffi::OsStrExt as _;
+        let mut names = vec![0; 65536];
+        let size = match flistxattr(input, names.as_mut_slice()) {
+            Ok(size) => size,
+            Err(rustix::io::Errno::NOTSUP) => 0,
+            Err(err) => return Err(io_error(err).into()),
+        };
+        for bytes in names[..size].split(|b| *b == 0).filter(|n| !n.is_empty()) {
+            if !bytes.starts_with(b"user.") {
+                continue;
+            }
+            let name = std::ffi::OsStr::from_bytes(bytes);
+            let mut value = vec![0; 65536];
+            let size = fgetxattr(input, name, value.as_mut_slice()).map_err(io_error)?;
+            fsetxattr(output, name, &value[..size], XattrFlags::empty()).map_err(io_error)?;
+        }
+    }
+    output.set_permissions(std::fs::Permissions::from_mode(source.mode() & 0o600))?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -798,35 +828,4 @@ mod tests {
         assert!(!outside.join("track.flac").exists());
         Ok(())
     }
-}
-
-#[cfg(unix)]
-fn preserve_access(input: &std::fs::File, output: &std::fs::File) -> Result<()> {
-    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
-    let source = input.metadata()?;
-    if source.uid() != output.metadata()?.uid() {
-        return Err(Error::Root("Cannot preserve the file owner.".into()));
-    }
-    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
-    {
-        use rustix::fs::{fgetxattr, flistxattr, fsetxattr, XattrFlags};
-        use std::os::unix::ffi::OsStrExt as _;
-        let mut names = vec![0; 65536];
-        let size = match flistxattr(input, names.as_mut_slice()) {
-            Ok(size) => size,
-            Err(rustix::io::Errno::NOTSUP) => 0,
-            Err(err) => return Err(io_error(err).into()),
-        };
-        for bytes in names[..size].split(|b| *b == 0).filter(|n| !n.is_empty()) {
-            if !bytes.starts_with(b"user.") && !cfg!(target_os = "macos") {
-                continue;
-            }
-            let name = std::ffi::OsStr::from_bytes(bytes);
-            let mut value = vec![0; 65536];
-            let size = fgetxattr(input, name, value.as_mut_slice()).map_err(io_error)?;
-            fsetxattr(output, name, &value[..size], XattrFlags::empty()).map_err(io_error)?;
-        }
-    }
-    output.set_permissions(std::fs::Permissions::from_mode(source.mode() & 0o600))?;
-    Ok(())
 }

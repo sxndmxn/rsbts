@@ -582,7 +582,26 @@ pub struct TagSnapshot {
     picture_count: usize,
 }
 
+pub type TagChanges = BTreeMap<String, (Vec<String>, Vec<String>)>;
+
 impl TagSnapshot {
+    pub(crate) fn changes(&self, tags: &CanonicalTags, profile: TagProfile) -> TagChanges {
+        let mut expected = expected_projected_values(tags, profile);
+        let mut changes = TagChanges::new();
+        for (key, before) in &self.projected_values {
+            let after = expected.remove(key).unwrap_or_default();
+            if *before != after {
+                changes.insert(key.clone(), (before.clone(), after));
+            }
+        }
+        changes.extend(
+            expected
+                .into_iter()
+                .map(|(key, after)| (key, (Vec::new(), after))),
+        );
+        changes
+    }
+
     #[must_use]
     pub fn unprojected_digest(&self) -> &str {
         &self.unprojected_digest
@@ -599,6 +618,10 @@ impl TagSnapshot {
     }
 
     #[must_use]
+    pub(crate) fn ambiguous_cover(&self) -> bool {
+        self.tag_type == "Mp4Ilst" && self.picture_count > 1
+    }
+
     pub const fn picture_count(&self) -> usize {
         self.picture_count
     }
@@ -614,6 +637,7 @@ pub(crate) fn rewrite_tags(
     path_hint: &Path,
     tags: &CanonicalTags,
     profile: TagProfile,
+    credits_only: bool,
 ) -> Result<()> {
     tags.validate()?;
     let mut probe_reader = file.try_clone()?;
@@ -636,7 +660,7 @@ pub(crate) fn rewrite_tags(
     options = options.lossy_text_encoding(false);
 
     rewrite_native_tag(file, file_type, options, false, &mut |generic| {
-        materialize_tag(generic, tags, profile)
+        materialize_tag(generic, tags, profile, credits_only)
     })?;
     failpoints::hit("fs.write-tag-staging")?;
     file.sync_all()?;
@@ -798,6 +822,10 @@ pub(crate) fn read_tag_snapshot_from_file(file: std::fs::File) -> Result<TagSnap
     let mut generic_reader = file.try_clone()?;
     generic_reader.seek(SeekFrom::Start(0))?;
     let tagged = probe_native(BufReader::new(generic_reader))?.read()?;
+    if let Some(tag) = tagged.primary_tag().or_else(|| tagged.first_tag()) {
+        native_one(tag, ItemKey::TrackTitle)?;
+        native_one(tag, ItemKey::AlbumTitle)?;
+    }
     let mut snapshot = snapshot_tagged(&tagged);
     if matches!(
         tagged.file_type(),
@@ -883,6 +911,38 @@ pub(crate) fn validate_materialized_snapshot(
             snapshot.projected_values
         )))
     }
+}
+
+const CREDIT_KEYS: &[ItemKey] = &[
+    ItemKey::TrackTitle,
+    ItemKey::AlbumTitle,
+    ItemKey::TrackArtist,
+    ItemKey::TrackArtists,
+    ItemKey::AlbumArtist,
+    ItemKey::AlbumArtists,
+];
+
+pub(crate) fn validate_credit_edit(
+    before: &TagSnapshot,
+    after: &TagSnapshot,
+    tags: &CanonicalTags,
+    profile: TagProfile,
+) -> Result<()> {
+    let mut expected = before.projected_values.clone();
+    let mut edits = expected_projected_values(tags, profile);
+    for field in CREDIT_KEYS {
+        let key = format!("{field:?}");
+        expected.remove(&key);
+        if let Some(value) = edits.remove(&key) {
+            expected.insert(key, value);
+        }
+    }
+    if after.projected_values != expected {
+        return Err(Error::Operation(
+            "The staged credit edit changed other metadata.".into(),
+        ));
+    }
+    Ok(())
 }
 
 fn expected_projected_values(
@@ -1164,8 +1224,17 @@ fn combine_digests(existing: &str, additions: &[String]) -> String {
 }
 
 #[allow(clippy::too_many_lines)]
-fn materialize_tag(tag: &mut Tag, values: &CanonicalTags, profile: TagProfile) -> Result<()> {
-    for key in projected_keys() {
+fn materialize_tag(
+    tag: &mut Tag,
+    values: &CanonicalTags,
+    profile: TagProfile,
+    credits_only: bool,
+) -> Result<()> {
+    for key in if credits_only {
+        CREDIT_KEYS
+    } else {
+        projected_keys()
+    } {
         tag.remove_key(*key);
     }
     put_one(tag, ItemKey::TrackTitle, &values.title, "title")?;
@@ -1188,6 +1257,9 @@ fn materialize_tag(tag: &mut Tag, values: &CanonicalTags, profile: TagProfile) -
         profile,
         "album artists",
     )?;
+    if credits_only {
+        return Ok(());
+    }
     put_many(tag, ItemKey::Genre, &values.genres, profile, "genres")?;
     put_optional(
         tag,
@@ -1523,6 +1595,13 @@ fn read_tags_with_title_fallback(path: &Path, fallback_title: Option<&str>) -> R
     let probe = probe_native(BufReader::new(file))?;
     let tagged_file = probe.read()?;
 
+    if let Some(tag) = tagged_file
+        .primary_tag()
+        .or_else(|| tagged_file.first_tag())
+    {
+        native_one(tag, ItemKey::TrackTitle)?;
+        native_one(tag, ItemKey::AlbumTitle)?;
+    }
     let properties = tagged_file.properties();
     let tag = tagged_file
         .primary_tag()
@@ -2189,7 +2268,13 @@ mod tests {
                 .read(true)
                 .write(true)
                 .open(&path)?;
-            rewrite_tags(&mut file, &path, &tags, TagProfile::ArchivalNativeRich)?;
+            rewrite_tags(
+                &mut file,
+                &path,
+                &tags,
+                TagProfile::ArchivalNativeRich,
+                false,
+            )?;
             drop(file);
             let item = read_tags(&path).map_err(|error| {
                 Error::Import(format!(
@@ -2245,7 +2330,7 @@ mod tests {
                     .read(true)
                     .write(true)
                     .open(&path)?;
-                rewrite_tags(&mut file, &path, &tags, profile)?;
+                rewrite_tags(&mut file, &path, &tags, profile, false)?;
                 let after = read_tag_snapshot(&path)?;
                 assert_eq!(after.unprojected_digest(), before.unprojected_digest());
                 assert_eq!(after.picture_digest(), before.picture_digest());
@@ -2411,7 +2496,7 @@ mod tests {
                     .read(true)
                     .write(true)
                     .open(&path)?;
-                rewrite_tags(&mut file, &path, &tags, profile)?;
+                rewrite_tags(&mut file, &path, &tags, profile, false)?;
                 drop(file);
                 let after_tags = read_tag_snapshot(&path)?;
                 validate_materialized_snapshot(&after_tags, &tags, profile).map_err(|error| {

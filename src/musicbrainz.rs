@@ -55,14 +55,7 @@ struct RecordingSearchEntry {
     #[serde(rename = "artist-credit", default)]
     artist_credit: Vec<ArtistCredit>,
     #[serde(default)]
-    releases: Vec<RecordingRelease>,
-    #[serde(default)]
     score: u32,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-struct RecordingRelease {
-    id: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -349,7 +342,7 @@ impl MetadataProvider for MusicBrainzProvider {
                 "MusicBrainz direct release lookup requires a MusicBrainz release ID".into(),
             ));
         }
-        self.lookup_release_detail(id.value(), 0, true).await
+        self.lookup_release_detail(id.value(), 100, true).await
     }
 
     async fn search_tracks(&self, query: &TrackQuery, limit: u32) -> Result<Vec<TrackCandidate>> {
@@ -491,7 +484,7 @@ fn recording_candidate(entry: RecordingSearchEntry) -> TrackCandidate {
         artist: format_artist_credit(&entry.artist_credit),
         length_ms: entry.length,
         provider_score: f64::from(entry.score.min(100)) / 100.0,
-        release_external_id: entry.releases.first().map(|release| release.id.clone()),
+        release_external_id: None,
     }
 }
 

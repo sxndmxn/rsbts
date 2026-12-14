@@ -226,7 +226,7 @@ pub(crate) fn decoded_audio_essence_hash_from_file(
         return ogg_audio_packet_hash(source);
     }
     if matches!(descriptor.container, Container::Wave | Container::Aiff) {
-        return pcm_audio_chunk_hash(source, descriptor.container);
+        return pcm_audio_chunk_hash(source, descriptor.container, false);
     }
     if matches!(
         descriptor.container,
@@ -370,7 +370,18 @@ fn ogg_audio_packet_hash(mut source: File) -> Result<String> {
     Ok(hasher.finalize().to_hex().to_string())
 }
 
-fn pcm_audio_chunk_hash(mut source: File, container: Container) -> Result<String> {
+pub(crate) fn expected_essence(file: File, path: &Path, expected: &str) -> Result<String> {
+    let current = decoded_audio_essence_hash_from_file(file.try_clone()?, path)?;
+    if current.starts_with("pcm-v2:") && expected.len() == 64 {
+        let mut source = file;
+        source.seek(SeekFrom::Start(0))?;
+        let descriptor = probe_media_from_file(source.try_clone()?, path)?;
+        return pcm_audio_chunk_hash(source, descriptor.container, true);
+    }
+    Ok(current)
+}
+
+fn pcm_audio_chunk_hash(mut source: File, container: Container, legacy: bool) -> Result<String> {
     source.seek(SeekFrom::Start(0))?;
     let mut form = [0_u8; 12];
     source.read_exact(&mut form)?;
@@ -383,7 +394,13 @@ fn pcm_audio_chunk_hash(mut source: File, container: Container) -> Result<String
         return Err(Error::Media("invalid PCM container header".into()));
     }
     let mut hasher = Hasher::new();
-    hasher.update(b"rsbts-pcm-sample-bytes-v1\0");
+    let mut format_seen = false;
+    if legacy {
+        hasher.update(b"rsbts-pcm-sample-bytes-v1\0");
+    } else {
+        hasher.update(b"rsbts-pcm-v2\0");
+        hasher.update(&form[8..]);
+    }
     loop {
         let mut chunk = [0_u8; 8];
         match source.read_exact(&mut chunk) {
@@ -396,7 +413,25 @@ fn pcm_audio_chunk_hash(mut source: File, container: Container) -> Result<String
         } else {
             u64::from(u32::from_be_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]))
         };
+        if !legacy
+            && (little_endian && &chunk[..4] == b"fmt " || !little_endian && &chunk[..4] == b"COMM")
+        {
+            if format_seen || size < if little_endian { 16 } else { 18 } {
+                return Err(Error::Media("Invalid or repeated PCM format chunk.".into()));
+            }
+            format_seen = true;
+            // The format chunk defines rate, layout, representation and frame size.
+            hasher.update(&size.to_le_bytes());
+            hash_exact_bytes(&mut source, size, &mut hasher)?;
+            if size % 2 != 0 {
+                source.seek(SeekFrom::Current(1))?;
+            }
+            continue;
+        }
         if &chunk[..4] == audio_chunk {
+            if !legacy && !format_seen {
+                return Err(Error::Media("Missing PCM format chunk.".into()));
+            }
             let mut payload_size = size;
             if container == Container::Aiff {
                 if size < 8 {
@@ -420,8 +455,16 @@ fn pcm_audio_chunk_hash(mut source: File, container: Container) -> Result<String
                     })?,
                 )))?;
             }
+            if !legacy {
+                hasher.update(&payload_size.to_le_bytes());
+            }
             hash_exact_bytes(&mut source, payload_size, &mut hasher)?;
-            return Ok(hasher.finalize().to_hex().to_string());
+            let digest = hasher.finalize().to_hex();
+            return Ok(if legacy {
+                digest.to_string()
+            } else {
+                format!("pcm-v2:{digest}")
+            });
         }
         let skip = size.saturating_add(size % 2);
         source.seek(SeekFrom::Current(i64::try_from(skip).map_err(|error| {
@@ -638,5 +681,19 @@ mod tests {
     fn capability_matrix_covers_every_initial_target() {
         assert_eq!(format_capabilities().len(), 13);
         assert!(format_capabilities().iter().all(|entry| entry.read));
+    }
+
+    #[test]
+    fn audit_rate_changes_essence() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("track.wav");
+        let mut bytes = wav(&[1, 2, 3, 4]);
+        std::fs::write(&path, &bytes)?;
+        let expected = decoded_audio_essence_hash(&path)?;
+        bytes[24..28].copy_from_slice(&16000u32.to_le_bytes());
+        bytes[28..32].copy_from_slice(&32000u32.to_le_bytes());
+        std::fs::write(&path, bytes)?;
+        assert_ne!(expected, decoded_audio_essence_hash(&path)?);
+        Ok(())
     }
 }

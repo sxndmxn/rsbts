@@ -157,6 +157,10 @@ pub fn write_config_create_new(config: &Config, path: &Path) -> Result<()> {
         .open(path)?;
     file.write_all(content.as_bytes())?;
     file.sync_all()?;
+    #[cfg(unix)]
+    if let Some(parent) = path.parent() {
+        std::fs::File::open(parent)?.sync_all()?;
+    }
     Ok(())
 }
 
@@ -353,7 +357,7 @@ fn add_provider_ids(row: &SqlRow, metadata: &mut ExtendedMetadata, item: bool) {
     };
     add("musicbrainz", "release", "mb_albumid");
     add("musicbrainz", "release_group", "mb_releasegroupid");
-    add("musicbrainz", "artist", "mb_albumartistid");
+    add("musicbrainz", "album-artist", "mb_albumartistid");
     add("discogs", "release", "discogs_albumid");
     add("discogs", "artist", "discogs_artistid");
     add("discogs", "label", "discogs_labelid");
@@ -376,7 +380,7 @@ fn preferred_release_id(ids: &[ExternalId]) -> Option<ExternalId> {
 
 fn preferred_track_id(ids: &[ExternalId]) -> Option<ExternalId> {
     ids.iter()
-        .find(|id| id.kind == "recording" || id.kind == "release_track")
+        .find(|id| id.kind == "recording" && id.provider == "musicbrainz")
         .cloned()
 }
 

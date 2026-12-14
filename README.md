@@ -108,6 +108,8 @@ The library requires a checked evaluation attestation for any future unattended 
 An attestation records zero false accepts across at least 30,000 independent cases from balanced release groups.
 Each case compares different editions within one release group.
 JSON loading checks constructor rules, report consistency, policy version, and acceptance rules.
+Reports include digests of the data and matcher source.
+Repeated edition pairs count as duplicate evidence even when their names or order differ.
 Callers must verify the underlying evaluation data.
 Acoustic fingerprints produce recording candidates only.
 
@@ -130,7 +132,9 @@ Exact-release confidence compares source label, catalog number, country, and med
 with candidate facts. Candidate metadata availability alone earns no credit.
 Label and catalog checks include repeated native values.
 Missing candidate facts remain unknown.
-Conflicting identifiers or edition facts require review, even with a shared release ID.
+A conflicting recording or release-track identifier blocks the match at every score.
+Selecting a recording does not select an edition.
+The catalog keeps scanned values separate from provider values and records their source and rights.
 Unattended acceptance requires a valid candidate, a finite score from 0 to 1,
 consistent result counts, and no provider errors.
 Release-ID checks include extended metadata and supported legacy aliases.
@@ -213,6 +217,7 @@ This applies to listing, statistics, updates, verification, modification, writin
 
 Bare keywords use literal substring matching across title, artist, album, album artist, and genre.
 Use `=value` for exact matching and `=~value` for exact matching that ignores case.
+The latter comparison and portable file names use the same Unicode normalization and case comparison.
 Use `:pattern` for regular expression matching across those fields.
 Album queries use album fields and can filter member tracks by fields such as `title`.
 
@@ -413,7 +418,19 @@ Both GNU mode flags use raw bytes without text conversion.
 escapes. Exports preserve spaces, percent signs, line breaks, and Unix
 backslashes in filenames. Empty roots can export empty manifests and bags.
 
+Restore checks the tag manifest and compares the complete payload inventory with the manifest.
+Each payload must appear exactly once.
+A new deep verification plan records the catalog revision.
+Changes to managed assets invalidate unfinished checks. Create a new plan after an upgrade.
+New WAV and AIFF audio checksums include the format information and sample data length.
+Existing checksums keep their original meaning.
+
 ## Projections and media
+
+`tag-project` changes only the requested credits and titles.
+Ambiguous repeated titles and ambiguous MP4 artwork block destructive changes.
+Schema version 11 adds verification history and ownership indexes.
+Back up the catalog before the first writable open.
 
 Tag, path, embedded-artwork, and external-artwork changes are reviewable,
 journaled projections. Tag writing uses sibling output, durability sync,
@@ -513,7 +530,7 @@ The link policy includes the starting path. Use `move` for files that the catalo
 A reserved asset path blocks a new import.
 
 On Unix, staged copies start with owner access only. Published copies retain at most the owner's read and write permissions.
-Linux and Android copies preserve `user.*` attributes. macOS copies preserve extended attributes.
+Linux and Android copies preserve `user.*` attributes.
 The operation stops if required attributes cannot transfer. The source stays in place.
 
 ## Command safety

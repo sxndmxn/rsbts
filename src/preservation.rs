@@ -327,6 +327,12 @@ impl Library {
             .sha256()
             .to_owned();
         let (file_count, byte_count) = manifest_shape(bag, &manifest)?;
+        let mismatch:bool=self.conn.query_row("SELECT EXISTS(SELECT 1 FROM preservation_manifests WHERE manifest_path=?1 AND (manifest_sha256!=?2 OR asset_count!=?3 OR byte_count!=?4))",params![path_text(&manifest)?,manifest_sha256,file_count,byte_count],|row|row.get(0))?;
+        if mismatch {
+            return Err(Error::Preservation(
+                "The bag differs from its recorded export.".into(),
+            ));
+        }
         let request = json!({
             "bag": bag,
             "destination": destination,
@@ -1072,7 +1078,55 @@ fn verify_manifest(
                 .push(format!("{}: {error}", relative.display())),
         }
     }
+    if format == ManifestFormat::BagIt {
+        verify_inventory(root, &anchored, &mut seen)?;
+    }
     Ok(report)
+}
+
+fn verify_inventory(root: &Path, anchored: &ReadRoot, seen: &mut HashSet<PathBuf>) -> Result<()> {
+    for entry in walkdir::WalkDir::new(root.join("data")).follow_root_links(false) {
+        let entry = entry.map_err(|e| Error::Preservation(e.to_string()))?;
+        if entry.file_type().is_dir() {
+            continue;
+        }
+        let relative = entry
+            .path()
+            .strip_prefix(root)
+            .map_err(|e| Error::Preservation(e.to_string()))?;
+        if !entry.file_type().is_file() || !seen.remove(relative) {
+            return Err(Error::Preservation(format!(
+                "Unexpected payload: {}",
+                relative.display()
+            )));
+        }
+    }
+    if !seen.is_empty() {
+        return Err(Error::Preservation("Missing payload files.".into()));
+    }
+    let file = anchored.open_file(&root.join("tagmanifest-sha256.txt"))?;
+    let mut tags = HashSet::new();
+    for line in BufReader::new(file).lines() {
+        let line = line?;
+        let (expected, relative) = parse_manifest_line(&line, ManifestFormat::Sha256)?;
+        if relative.starts_with("data")
+            || !tags.insert(relative.clone())
+            || !digest_reader(anchored.open_file(&root.join(&relative))?)?
+                .sha256()
+                .eq_ignore_ascii_case(expected)
+        {
+            return Err(Error::Preservation(format!(
+                "Invalid tag manifest entry: {}",
+                relative.display()
+            )));
+        }
+    }
+    for name in ["bagit.txt", "manifest-sha256.txt"] {
+        if !tags.contains(Path::new(name)) {
+            return Err(Error::Preservation(format!("Tag manifest omits {name}")));
+        }
+    }
+    Ok(())
 }
 
 fn manifest_shape(root: &Path, manifest: &Path) -> Result<(u64, u64)> {
@@ -1434,6 +1488,15 @@ mod tests {
             bag.join("bagit.txt"),
             b"BagIt-Version: 1.0\nTag-File-Character-Encoding: UTF-8\n",
         )?;
+        let mut tags = String::new();
+        for name in ["bagit.txt", "manifest-sha256.txt"] {
+            let digest = digest_reader(std::fs::File::open(bag.join(name))?)?;
+            tags.push_str(digest.sha256());
+            tags.push_str("  ");
+            tags.push_str(name);
+            tags.push('\n');
+        }
+        std::fs::write(bag.join("tagmanifest-sha256.txt"), tags)?;
         Ok((temporary, Library::open_in_memory()?, bag))
     }
 
@@ -2454,6 +2517,15 @@ mod tests {
                 .any(|name| name.contains("manifest-stage"));
             assert!(!orphaned, "boundary {fail_at}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn audit_unlisted_bag_payload_blocks_restore() -> Result<()> {
+        let (tmp, lib, bag) = restore_fixture()?;
+        assert!(lib.plan_restore(&bag, &tmp.path().join("ok")).is_ok());
+        std::fs::write(bag.join("data/omitted"), b"audio")?;
+        assert!(lib.plan_restore(&bag, &tmp.path().join("out")).is_err());
         Ok(())
     }
 }

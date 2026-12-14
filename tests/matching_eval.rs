@@ -15,8 +15,8 @@ fn evaluation(
             HardNegativeCase::new(
                 format!("case-{}", if duplicate && index == 1 { 0 } else { index }),
                 format!("group-{}", index % groups),
-                "expected",
-                "competing",
+                format!("expected-{index}"),
+                format!("competing-{index}"),
                 accepted && index == 0,
             )
         })

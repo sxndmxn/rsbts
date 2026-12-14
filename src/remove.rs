@@ -47,9 +47,7 @@ impl RemovalPlan {
                 if let Some(album_id) = item.album_id {
                     *selected_albums.entry(album_id).or_default() += 1;
                 }
-                if !crate::db::journal_entry_exists(&item.path)? {
-                    missing_files.push(item.path.clone());
-                } else {
+                if crate::db::journal_entry_exists(&item.path)? {
                     let item_id = item.id.ok_or_else(|| {
                         Error::Import(
                             "cannot delete a file for an item without a database ID".into(),
@@ -58,6 +56,8 @@ impl RemovalPlan {
                     let asset = library.verified_asset_for_item(item_id, &item.path)?;
                     library.require_asset_root_mutation(&asset.asset_id)?;
                     files.push(fingerprint_path(&asset)?);
+                } else {
+                    missing_files.push(item.path.clone());
                 }
             }
             for (album_id, selected_count) in selected_albums {

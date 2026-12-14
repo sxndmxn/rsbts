@@ -1148,6 +1148,40 @@ fn print_candidate_changes(
             continue;
         };
         let index = assignment.item_index + 1;
+        difference(
+            &format!("Track {index} recording ID"),
+            item.track_external_id
+                .as_ref()
+                .map_or("unknown", rsbts::ExternalId::value),
+            if release.provider == "discogs" {
+                "unassigned"
+            } else {
+                &track.external_id
+            },
+        )?;
+        difference(
+            &format!("Track {index} release ID"),
+            item.release_external_id
+                .as_ref()
+                .map_or("unknown", rsbts::ExternalId::value),
+            if plan.singleton {
+                "no edition selected"
+            } else {
+                &release.external_id
+            },
+        )?;
+        difference(
+            &format!("Track {index} release-track ID"),
+            item.extended
+                .external_ids
+                .iter()
+                .find(|id| matches!(id.kind(), "release-track" | "release_track"))
+                .map_or("unknown", rsbts::ExternalId::value),
+            track
+                .release_track_external_id
+                .as_deref()
+                .unwrap_or("unknown"),
+        )?;
         difference(&format!("Track {index} title"), &item.title, &track.title)?;
         difference(
             &format!("Track {index} artist"),
@@ -1416,6 +1450,12 @@ fn audit(
     }
     for issue in report.issues() {
         match issue {
+            AuditIssue::IncompatibleCatalogLink { item_id } => {
+                outln!(
+                    streams,
+                    "Incompatible recording or edition for item {item_id}"
+                );
+            }
             AuditIssue::RetainedFileOwnershipConflict {
                 path,
                 asset_id,
@@ -1604,6 +1644,7 @@ fn integrity(library: &Library, output: OutputFormat) -> Result<Outcome> {
     })
 }
 
+#[allow(clippy::too_many_lines)]
 fn update(
     library: &Library,
     query: &[String],
@@ -1788,6 +1829,7 @@ fn write_tags(
     };
     let preview = serde_json::json!({
         "operation": "write",
+        "changes": plan.files.iter().map(rsbts::write::PlannedTagWrite::changes).collect::<Vec<_>>(),
         "files": plan.files.iter().map(|file| &file.item.path).collect::<Vec<_>>(),
         "dry_run": dry_run,
     });
@@ -1795,6 +1837,15 @@ fn write_tags(
         outln!(streams, "Tag-write plan: {} file(s)", plan.files.len());
         for file in &plan.files {
             outln!(streams, "  {}", terminal_safe(file.item.path.display()));
+            for (field, (before, after)) in file.changes() {
+                outln!(
+                    streams,
+                    "    {}  {} -> {}",
+                    terminal_safe(field),
+                    terminal_safe(serde_json::to_string(before)?),
+                    terminal_safe(serde_json::to_string(after)?)
+                );
+            }
         }
     } else if output == OutputFormat::Jsonl || dry_run || plan.files.is_empty() {
         emit(output, &preview)?;
@@ -1991,10 +2042,16 @@ fn migrate_beets(
     output: OutputFormat,
     streams: &mut Streams<'_>,
 ) -> CliResult<Outcome> {
-    let output_database = output_database.map_or_else(
+    let output_database = std::path::absolute(output_database.map_or_else(
         || config.library.database.clone(),
         std::path::Path::to_path_buf,
-    );
+    ))
+    .map_err(Error::from)?;
+    let absolute_config = output_config
+        .map(std::path::absolute)
+        .transpose()
+        .map_err(Error::from)?;
+    let output_config = absolute_config.as_deref();
     if let Some(path) = output_config {
         if std::path::absolute(path).map_err(Error::from)?
             == std::path::absolute(&output_database).map_err(Error::from)?
@@ -2085,6 +2142,7 @@ fn migrate_beets(
         ".{name}.rsbts-migrate-{}.tmp",
         uuid::Uuid::new_v4()
     ));
+    let mut published = false;
     let import_result = (|| -> Result<()> {
         let mut library = Library::open(&temporary)?;
         library.import_migrated_groups(&migration.groups)?;
@@ -2096,6 +2154,7 @@ fn migrate_beets(
         }
         drop(library);
         std::fs::hard_link(&temporary, &output_database)?;
+        published = true;
         std::fs::File::open(parent)?.sync_all()?;
         std::fs::remove_file(&temporary)?;
         if let Some(output_config) = output_config {
@@ -2106,7 +2165,12 @@ fn migrate_beets(
     if import_result.is_err() && temporary.exists() {
         let _ = std::fs::remove_file(&temporary);
     }
-    import_result?;
+    if let Err(error) = import_result {
+        if published {
+            return Err(Error::Recovery(format!("Migration published {}. Verify the database and set library.database to this absolute path before use. {error}",output_database.display())).into());
+        }
+        return Err(error.into());
+    }
     if output == OutputFormat::Text {
         outln!(
             streams,
@@ -2373,27 +2437,29 @@ fn provider_refresh(
     } else {
         library.plan_provider_refresh(kind, &id)?
     };
-    if dry_run {
-        if output == OutputFormat::Text {
+    if output == OutputFormat::Text {
+        println!(
+            "Provider refresh: {} field-level change(s)",
+            plan.diffs().len()
+        );
+        for diff in plan.diffs() {
             println!(
-                "Provider refresh: {} field-level change(s)",
-                plan.diffs().len()
+                "  {}: {:?} -> {:?}",
+                diff.field(),
+                diff.before(),
+                diff.after()
             );
-            for diff in plan.diffs() {
-                println!(
-                    "  {}: {:?} -> {:?}",
-                    diff.field(),
-                    diff.before(),
-                    diff.after()
-                );
-            }
-            println!("Dry run: canonical values and media tags are unchanged");
-        } else {
-            emit(
-                output,
-                &serde_json::json!({"plan": plan, "executed": false}),
-            )?;
         }
+        if dry_run {
+            println!("Dry run: canonical values and media tags are unchanged");
+        }
+    } else if dry_run {
+        emit(
+            output,
+            &serde_json::json!({"plan": plan, "executed": false}),
+        )?;
+    }
+    if dry_run {
         return Ok(Outcome::Success);
     }
     if !yes && !confirm("Apply every reviewed canonical field change (media tags stay unchanged)?")?
@@ -2432,24 +2498,22 @@ fn tag_project(
 ) -> Result<Outcome> {
     let profile = parse_tag_profile(raw_profile)?;
     let tags = CanonicalTags::new(title, artists, album, album_artists)?;
-    let plan = if dry_run {
-        library.preview_tag_projection(item_id, tags, profile)?
-    } else {
-        library.plan_tag_projection(item_id, tags, profile)?
-    };
-    if dry_run {
-        if output == OutputFormat::Text {
-            println!(
-                "Tag projection {}: {} (original retained)",
-                plan.id().as_str(),
-                terminal_safe(plan.path().display())
-            );
-        } else {
-            emit(
-                output,
-                &serde_json::json!({"plan": plan, "executed": false}),
-            )?;
+    let plan = library.plan_credit_edit(item_id, tags.clone(), profile, dry_run)?;
+    if output == OutputFormat::Text {
+        println!(
+            "Tag projection {}: {} (original retained)",
+            plan.id().as_str(),
+            terminal_safe(plan.path().display())
+        );
+        let edits = serde_json::to_value(&tags)?;
+        for key in ["title", "track_artists", "album", "album_artists"] {
+            println!("  {key} = {}", terminal_safe(&edits[key]));
         }
+        println!("All other metadata fields stay unchanged.");
+    } else if dry_run {
+        emit(output, &serde_json::json!({"plan":plan,"executed":false}))?;
+    }
+    if dry_run {
         return Ok(Outcome::Success);
     }
     if !yes && !confirm("Write this tag projection and retain the original file?")? {
@@ -2484,20 +2548,20 @@ fn path_project(
     } else {
         library.plan_path_projection(asset_id, destination, profile)?
     };
+    if output == OutputFormat::Text {
+        println!(
+            "Path projection {}: {} -> {}",
+            plan.id().as_str(),
+            terminal_safe(plan.source().display()),
+            terminal_safe(plan.destination().display())
+        );
+    } else if dry_run {
+        emit(
+            output,
+            &serde_json::json!({"plan": plan, "executed": false}),
+        )?;
+    }
     if dry_run {
-        if output == OutputFormat::Text {
-            println!(
-                "Path projection {}: {} -> {}",
-                plan.id().as_str(),
-                terminal_safe(plan.source().display()),
-                terminal_safe(plan.destination().display())
-            );
-        } else {
-            emit(
-                output,
-                &serde_json::json!({"plan": plan, "executed": false}),
-            )?;
-        }
         return Ok(Outcome::Success);
     }
     if !yes && !confirm("Apply this journaled no-clobber path projection?")? {

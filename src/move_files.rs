@@ -48,6 +48,8 @@ impl MovePlan {
             library.require_asset_root_mutation(&asset.asset_id)?;
             library.require_path_root_mutation(library_dir)?;
             library.require_path_root_mutation(&destination)?;
+            crate::naming::reject_existing_alias(library_dir, &destination)?;
+            library.require_unreserved_path(&destination)?;
             if destination.exists() || destination.is_symlink() {
                 return Err(Error::Import(format!(
                     "move destination already exists: {}",
@@ -130,6 +132,8 @@ impl<'a> MoveExecutor<'a> {
 
     fn move_one(&mut self, track: &PlannedTrack) -> Result<()> {
         self.library.require_persistent()?;
+        crate::naming::reject_existing_alias(&self.library_dir, &track.destination)?;
+        self.library.require_unreserved_path(&track.destination)?;
         let item_id = self
             .library
             .require_current_file_plan(&track.item, &track.source)?;

@@ -710,7 +710,7 @@ fn compile_expression(
         }
         FieldOperation::ExactIgnoreCase(value) => {
             parameters.push(Value::Text(value.clone()));
-            format!("{column} = ? COLLATE NOCASE")
+            format!("unicode_fold(CAST({column} AS TEXT)) = unicode_fold(CAST(? AS TEXT))")
         }
         FieldOperation::Glob(pattern) => {
             parameters.push(Value::Text(pattern.clone()));

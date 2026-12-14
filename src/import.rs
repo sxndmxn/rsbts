@@ -220,8 +220,16 @@ pub struct ApprovedAlbumPlan {
     action: Action,
     library_dir: PathBuf,
     warnings: Vec<String>,
+    selection: Option<ProviderSelection>,
     directories: HashMap<PathBuf, String>,
     catalog: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ProviderSelection {
+    pub candidate: ReleaseCandidate,
+    pub scanned: Vec<Item>,
+    pub singleton: bool,
 }
 
 impl ApprovedAlbumPlan {
@@ -475,6 +483,15 @@ impl<'a> ImportPlanner<'a> {
         }
 
         let selected = selected_candidate(plan, choice)?;
+        if let Some(candidate) = selected {
+            if !plan.singleton
+                && conflicting_tracks(&plan.items, &candidate.release, &candidate.track_matches)
+            {
+                return Err(Error::Import(
+                    "The selected edition conflicts with the embedded track identifiers.".into(),
+                ));
+            }
+        }
         let (mut album, items) = album_and_items(plan, selected);
         let tracks = self.plan_tracks(items, &plan.evidence)?;
         let mut warnings = Vec::new();
@@ -483,6 +500,11 @@ impl<'a> ImportPlanner<'a> {
             .await?;
 
         let mut approved = ApprovedAlbumPlan {
+            selection: selected.map(|c| ProviderSelection {
+                candidate: c.release.clone(),
+                scanned: plan.items.clone(),
+                singleton: plan.singleton,
+            }),
             directories: HashMap::new(),
             catalog: self.library.path().map(Path::to_owned),
             album,
@@ -790,12 +812,13 @@ impl<'a> ImportExecutor<'a> {
             .iter()
             .map(|track| track.item.clone())
             .collect::<Vec<_>>();
-        if let Err(error) = self.library.commit_import_at_root_with_artwork(
+        if let Err(error) = self.library.commit_selected_import(
             &operation_id,
             plan.album.as_ref(),
             &items,
             Some(&plan.library_dir),
             plan.artwork.as_ref().map(|artwork| &artwork.original),
+            plan.selection.as_ref(),
         ) {
             return Err(self.rollback_failed(&operation_id, error));
         }
@@ -836,8 +859,14 @@ impl<'a> ImportExecutor<'a> {
             .iter()
             .map(|track| track.item.clone())
             .collect::<Vec<_>>();
-        self.library
-            .commit_import(&operation_id, plan.album.as_ref(), &items)?;
+        self.library.commit_selected_import(
+            &operation_id,
+            plan.album.as_ref(),
+            &items,
+            None,
+            None,
+            plan.selection.as_ref(),
+        )?;
         self.library.complete_operation(&operation_id)?;
         Ok(ImportReport {
             imported_tracks: active_tracks.len(),
@@ -1116,7 +1145,11 @@ fn album_and_items(
 ) -> (Option<Album>, Vec<Item>) {
     let mut items = plan.items.clone();
     if let Some(candidate) = selected {
-        apply_release_metadata(&mut items, candidate);
+        if plan.singleton {
+            apply_recording(&mut items, candidate);
+        } else {
+            apply_release_metadata(&mut items, candidate);
+        }
     }
     if plan.singleton {
         for item in &mut items {
@@ -1138,11 +1171,13 @@ fn album_and_items(
             .and_then(|candidate| candidate.release.year)
             .or_else(|| plan.items.first().and_then(|item| item.year)),
         artpath: None,
-        external_id: selected.map(|candidate| ExternalId {
-            provider: candidate.release.provider.clone(),
-            kind: "release".into(),
-            value: candidate.release.external_id.clone(),
-        }),
+        external_id: selected
+            .map(|candidate| ExternalId {
+                provider: candidate.release.provider.clone(),
+                kind: "release".into(),
+                value: candidate.release.external_id.clone(),
+            })
+            .or_else(|| common_release_id(&items).cloned()),
         added: Timestamp::now(),
         extended: shared_album_metadata(&items),
     };
@@ -1445,10 +1480,13 @@ fn group_into_albums(items: Vec<Item>) -> Vec<AlbumGroup> {
         let key = if known {
             let scope = album_scope(&item.path);
             format!(
-                "tag:{}\0{}\0{}",
+                "tag:{}\0{}\0{}\0{:?}",
                 scope.to_string_lossy(),
                 normalize(artist),
-                normalize(&item.album)
+                normalize(&item.album),
+                item.release_external_id
+                    .as_ref()
+                    .map(|id| (id.provider(), id.value()))
             )
         } else {
             format!("singleton:{}", item.path.to_string_lossy())
@@ -1534,9 +1572,18 @@ fn score_track_candidates(
             if !duration_ok {
                 failures.push("duration differs by more than three seconds".into());
             }
+            if item.track_external_id.as_ref().is_some_and(|id| {
+                id.provider() != track.provider
+                    || !same_provider_id_value(&track.provider, id.value(), &track.external_id)
+            }) {
+                failures.push(
+                    "The recording identifier differs. Selection will detach the previous edition."
+                        .into(),
+                );
+            }
             let release = ReleaseCandidate {
                 provider: track.provider.clone(),
-                external_id: track.release_external_id.clone().unwrap_or_default(),
+                external_id: String::new(),
                 title: item.album.clone(),
                 artist: track.artist.clone(),
                 year: item.year,
@@ -1587,6 +1634,11 @@ fn score_track_candidates(
             }
         })
         .collect::<Vec<_>>();
+    rank_track_candidates(&mut candidates, threshold, required_margin);
+    candidates
+}
+
+fn rank_track_candidates(candidates: &mut [ScoredCandidate], threshold: f64, required_margin: f64) {
     candidates.sort_by(|left, right| {
         right
             .confidence
@@ -1600,7 +1652,6 @@ fn score_track_candidates(
     if let Some(best) = candidates.first_mut() {
         apply_singleton_confidence_gates(best, runner_up, threshold, required_margin);
     }
-    candidates
 }
 
 fn apply_singleton_confidence_gates(
@@ -1692,8 +1743,12 @@ fn score_candidates(
                     mean_track.mul_add(TRACK_WEIGHT, provider * PROVIDER_WEIGHT),
                 ),
             );
-            let (exact_release_identity, edition_failures) =
+            let (mut exact_release_identity, mut edition_failures) =
                 compare_release_edition(items, &release);
+            if conflicting_tracks(items, &release, &track_matches) {
+                exact_release_identity = 0.0;
+                edition_failures.push("Recording or release-track identifiers conflict.".into());
+            }
             ScoredCandidate {
                 release,
                 confidence: ConfidenceBreakdown {
@@ -2221,6 +2276,73 @@ fn match_tracks(items: &[Item], tracks: &[ProviderTrack]) -> Vec<TrackMatch> {
         .collect()
 }
 
+fn apply_recording(items: &mut [Item], candidate: &ScoredCandidate) {
+    let (Some(item), Some(track)) = (items.first_mut(), candidate.release.tracks.first()) else {
+        return;
+    };
+    let provider = &candidate.release.provider;
+    let changed = item.track_external_id.as_ref().is_some_and(|id| {
+        id.provider() != provider
+            || !same_provider_id_value(provider, id.value(), &track.external_id)
+    }) || item.title != track.title
+        || item.artist != track.artist;
+    if changed || provider == "discogs" || item.track_external_id.is_none() {
+        item.extended.external_ids.retain(|id| {
+            !matches!(
+                external_id_family(id.kind()),
+                "recording"
+                    | "release-track"
+                    | "release"
+                    | "release-group"
+                    | "release_group"
+                    | "artist"
+                    | "album-artist"
+            )
+        });
+        item.release_external_id = None;
+        item.track_external_id = None;
+    }
+    item.title.clone_from(&track.title);
+    if item.artist != track.artist {
+        item.extended.artists = vec![track.artist.clone()];
+    }
+    item.artist.clone_from(&track.artist);
+    // A Discogs position identifies one entry on one edition, never a recording.
+    if provider != "discogs" && !track.external_id.is_empty() {
+        let id = ExternalId {
+            provider: provider.clone(),
+            kind: "recording".into(),
+            value: track.external_id.clone(),
+        };
+        replace_external_id(&mut item.extended.external_ids, id.clone());
+        item.track_external_id = Some(id);
+    }
+}
+
+fn conflicting_tracks(items: &[Item], release: &ReleaseCandidate, matches: &[TrackMatch]) -> bool {
+    matches.iter().any(|m| {
+        let (Some(item), Some(track)) =
+            (items.get(m.item_index), release.tracks.get(m.track_index))
+        else {
+            return true;
+        };
+        item.track_external_id
+            .iter()
+            .chain(&item.extended.external_ids)
+            .filter(|id| id.provider() == release.provider)
+            .any(|id| {
+                let supplied = match external_id_family(id.kind()) {
+                    "recording" => Some(track.external_id.as_str()),
+                    "release-track" => track.release_track_external_id.as_deref(),
+                    _ => None,
+                };
+                supplied.is_some_and(|value| {
+                    !value.is_empty() && !same_provider_id_value(id.provider(), id.value(), value)
+                })
+            })
+    })
+}
+
 fn apply_release_metadata(items: &mut [Item], candidate: &ScoredCandidate) {
     let release_id = (!candidate.release.external_id.is_empty()).then(|| ExternalId {
         provider: candidate.release.provider.clone(),
@@ -2379,6 +2501,7 @@ fn validate_destination(root: &Path, destination: &Path) -> Result<()> {
             destination.display()
         )));
     }
+    crate::naming::reject_existing_alias(root, destination)?;
     let mut current = root.to_path_buf();
     if current
         .symlink_metadata()
@@ -2888,7 +3011,7 @@ mod tests {
     }
 
     #[test]
-    fn matching_and_unrelated_extended_release_ids_preserve_evidence() -> Result<()> {
+    fn direct_evidence_distinguishes_unrelated_and_conflicting_ids() -> Result<()> {
         let mut accepted = Vec::new();
         for (provider, kind, value) in [
             (
@@ -2915,8 +3038,9 @@ mod tests {
             );
         }
         assert_eq!(
-            accepted, [true; 3],
-            "unrelated IDs blocked direct-ID evidence"
+            accepted,
+            [true, true, false],
+            "Only the conflicting recording ID must block this direct match"
         );
         Ok(())
     }
@@ -3867,6 +3991,7 @@ mod tests {
         planned_item.file_size = Some(metadata.len());
         planned_item.mtime = crate::timestamp::file_timestamp(metadata.modified()?)?;
         let mut plan = ApprovedAlbumPlan {
+            selection: None,
             directories: HashMap::new(),
             catalog: None,
             album: Some(Album {

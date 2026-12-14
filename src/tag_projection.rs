@@ -32,6 +32,7 @@ pub struct TagProjectionPlan {
     audio_essence_hash: String,
     before: TagSnapshot,
     tags: CanonicalTags,
+    credits_only: bool,
     profile: TagProfile,
 }
 
@@ -81,7 +82,7 @@ impl Library {
         tags: CanonicalTags,
         profile: TagProfile,
     ) -> Result<TagProjectionPlan> {
-        self.build_tag_projection(item_id, tags, profile, true)
+        self.build_tag_projection(item_id, tags, profile, true, false)
     }
 
     /// Run the exact projection validation without persisting plan state.
@@ -91,7 +92,18 @@ impl Library {
         tags: CanonicalTags,
         profile: TagProfile,
     ) -> Result<TagProjectionPlan> {
-        self.build_tag_projection(item_id, tags, profile, false)
+        self.build_tag_projection(item_id, tags, profile, false, false)
+    }
+
+    /// Change only title, album and their artist credits.
+    pub fn plan_credit_edit(
+        &self,
+        item_id: i64,
+        tags: CanonicalTags,
+        profile: TagProfile,
+        preview: bool,
+    ) -> Result<TagProjectionPlan> {
+        self.build_tag_projection(item_id, tags, profile, !preview, true)
     }
 
     #[allow(clippy::too_many_lines)]
@@ -101,6 +113,7 @@ impl Library {
         tags: CanonicalTags,
         profile: TagProfile,
         persist: bool,
+        credits_only: bool,
     ) -> Result<TagProjectionPlan> {
         let stored = self
             .conn
@@ -157,13 +170,14 @@ impl Library {
             )));
         }
         let essence = decoded_audio_essence_hash_from_file(root.open_file(&path)?, &path)?;
-        if stored_essence
-            .as_deref()
-            .is_some_and(|stored| stored != essence)
-        {
-            return Err(Error::Operation(format!(
-                "asset {asset_id} decoded audio does not match its catalog evidence"
-            )));
+        if let Some(stored) = stored_essence.as_deref() {
+            if stored != essence
+                && crate::media::expected_essence(root.open_file(&path)?, &path, stored)? != stored
+            {
+                return Err(Error::Operation(format!(
+                    "asset {asset_id} decoded audio does not match its catalog evidence"
+                )));
+            }
         }
         let before = read_tag_snapshot_from_file(root.open_file(&path)?)?;
         let request = serde_json::to_value(&tags)?;
@@ -173,7 +187,7 @@ impl Library {
             "profile": profile,
             "policy_version": profile.policy_version(),
             "before": before,
-            "after": tags,
+            "after": tags,"credits_only":credits_only,
         });
         let plan_id = if persist {
             let id =
@@ -216,6 +230,7 @@ impl Library {
             source_size: digests.byte_size(),
             audio_essence_hash: essence,
             before,
+            credits_only,
             tags,
             profile,
         })
@@ -253,7 +268,7 @@ impl Library {
                 "profile": plan.profile,
                 "policy_version": plan.profile.policy_version(),
                 "before": plan.before,
-                "after": plan.tags,
+                "after": plan.tags,"credits_only":plan.credits_only,
             }),
         )?;
         self.require_projection_step(
@@ -283,6 +298,7 @@ impl<'a> TagProjectionExecutor<'a> {
     }
 
     /// Execute an approved tag projection, retaining the verified original.
+    #[allow(clippy::too_many_lines)] // Keep the journal transitions in execution order.
     pub fn execute(&mut self, plan: &TagProjectionPlan) -> Result<TagProjectionReceipt> {
         self.library.require_persistent()?;
         self.library
@@ -388,6 +404,7 @@ impl<'a> TagProjectionExecutor<'a> {
         }
     }
 
+    #[allow(clippy::too_many_lines)] // Keep the journal transitions in execution order.
     fn execute_journaled(
         &mut self,
         root: &AnchoredRoot,
@@ -407,10 +424,20 @@ impl<'a> TagProjectionExecutor<'a> {
         })?;
         {
             let mut staged = root.open_file_read_write(rewrite)?;
-            rewrite_tags(&mut staged, &plan.path, &plan.tags, plan.profile)?;
+            rewrite_tags(
+                &mut staged,
+                &plan.path,
+                &plan.tags,
+                plan.profile,
+                plan.credits_only,
+            )?;
         }
         let after = read_tag_snapshot_from_file(root.open_file(rewrite)?)?;
-        validate_materialized_snapshot(&after, &plan.tags, plan.profile)?;
+        if plan.credits_only {
+            crate::tags::validate_credit_edit(&plan.before, &after, &plan.tags, plan.profile)?;
+        } else {
+            validate_materialized_snapshot(&after, &plan.tags, plan.profile)?;
+        }
         if after.unprojected_digest() != plan.before.unprojected_digest()
             || after.picture_digest() != plan.before.picture_digest()
         {
@@ -748,6 +775,37 @@ mod tests {
             .and_then(|item| item.id)
             .ok_or_else(|| Error::Operation("test import has no item ID".into()))?;
         Ok((library, id))
+    }
+
+    #[test]
+    fn audit_editor_keeps_file_during_publication() -> Result<()> {
+        let temporary = tempfile::tempdir()?;
+        let path = temporary.path().join("track.wav");
+        std::fs::write(&path, wav(&[0, 1, -1, 2]))?;
+        let (mut library, item_id) = managed_library(&path)?;
+        let tags =
+            CanonicalTags::new("New", vec!["Artist".into()], "Album", vec!["Artist".into()])?;
+        let plan = library.plan_tag_projection(item_id, tags, TagProfile::PortablePlayer)?;
+        library.approve_tag_projection(&plan)?;
+        let edited = path.clone();
+        library.conn.create_scalar_function(
+            "edit_original",
+            0,
+            rusqlite::functions::FunctionFlags::SQLITE_UTF8,
+            move |_| {
+                std::fs::write(&edited, b"concurrent edit")
+                    .map_err(|err| rusqlite::Error::UserFunctionError(Box::new(err)))?;
+                Ok(true)
+            },
+        )?;
+        library.conn.execute_batch(
+            "CREATE TEMP TRIGGER before_publish AFTER UPDATE OF state ON operation_journal
+            WHEN NEW.state='finalizing' BEGIN SELECT edit_original(); END;",
+        )?;
+        let result = TagProjectionExecutor::new(&mut library).execute(&plan);
+        assert_eq!(std::fs::read(&path)?, b"concurrent edit");
+        assert!(result.is_err());
+        Ok(())
     }
 
     #[test]
