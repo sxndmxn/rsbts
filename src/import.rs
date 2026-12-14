@@ -236,7 +236,8 @@ impl<'a> ImportPlanner<'a> {
     /// Scan existing tags without querying metadata providers.
     pub fn plan_existing_tags(&self, paths: &[PathBuf]) -> ImportPlan {
         let progress = ConsoleProgress::new();
-        let (items, scan_issues) = scan_paths(paths, self.options.follow_symlinks, &progress);
+        let (items, scan_issues) =
+            scan_paths(self.library, paths, self.options.follow_symlinks, &progress);
         let albums = group_into_albums(items)
             .into_iter()
             .map(|group| AlbumPlan {
@@ -264,7 +265,8 @@ impl<'a> ImportPlanner<'a> {
     )]
     pub async fn plan(&self, paths: &[PathBuf]) -> ImportPlan {
         let progress = ConsoleProgress::new();
-        let (items, scan_issues) = scan_paths(paths, self.options.follow_symlinks, &progress);
+        let (items, scan_issues) =
+            scan_paths(self.library, paths, self.options.follow_symlinks, &progress);
         let groups = group_into_albums(items);
         let mut albums = Vec::with_capacity(groups.len());
 
@@ -406,12 +408,14 @@ impl<'a> ImportPlanner<'a> {
     }
 
     fn plan_tracks(&self, items: Vec<Item>) -> Result<Vec<PlannedTrack>> {
+        let exclusions = self.library.import_exclusions()?;
         let mut destinations = HashMap::<String, PathBuf>::new();
         let mut tracks = Vec::with_capacity(items.len());
         for mut item in items {
             let source = std::fs::canonicalize(&item.path).map_err(|error| {
                 Error::Import(format!("cannot resolve {}: {error}", item.path.display()))
             })?;
+            exclusions.check_import(&source)?;
             let metadata = std::fs::metadata(&source)?;
             let scanned_mtime: Timestamp = crate::timestamp::file_timestamp(metadata.modified()?)?;
             if item.file_size != Some(metadata.len()) || item.mtime != scanned_mtime {
@@ -430,6 +434,7 @@ impl<'a> ImportPlanner<'a> {
                 let destination =
                     append_extension(&self.options.library_dir.join(relative), extension);
                 validate_destination(&self.options.library_dir, &destination)?;
+                exclusions.check_import(&destination)?;
                 reject_duplicate_destination(&mut destinations, &source, &destination)?;
                 destination
             };
@@ -730,6 +735,7 @@ impl<'a> ImportExecutor<'a> {
     }
 
     fn validate_plan_shape(&self, plan: &ApprovedAlbumPlan) -> Result<()> {
+        let exclusions = self.library.import_exclusions()?;
         if let Some(album) = &plan.album {
             validate_album_metadata(album)?;
         }
@@ -737,6 +743,8 @@ impl<'a> ImportExecutor<'a> {
         let mut destinations = HashSet::new();
         for track in &plan.tracks {
             validate_item_metadata(&track.item)?;
+            exclusions.check_import(&track.source)?;
+            exclusions.check_import(&track.destination)?;
             if plan.action == Action::InPlace {
                 if track.source != track.destination {
                     return Err(Error::Import(
@@ -1166,12 +1174,23 @@ impl ScanProgress for NoProgress {
 }
 
 fn scan_paths<P: ScanProgress>(
+    library: &Library,
     paths: &[PathBuf],
     follow_symlinks: bool,
     progress: &P,
 ) -> (Vec<Item>, Vec<ScanIssue>) {
     let mut files = Vec::new();
     let mut issues = Vec::new();
+    let exclusions = match library.import_exclusions() {
+        Ok(exclusions) => exclusions,
+        Err(error) => {
+            issues.push(ScanIssue {
+                path: library.path().unwrap_or_else(|| Path::new("")).to_owned(),
+                message: format!("cannot check journal ownership: {error}"),
+            });
+            return (Vec::new(), issues);
+        }
+    };
     let mut seen = HashSet::new();
     let direct_files = paths
         .iter()
@@ -1190,15 +1209,28 @@ fn scan_paths<P: ScanProgress>(
                                     .into(),
                             });
                         }
-                        Ok(canonical)
-                            if (is_audio_file(&canonical)
+                        Ok(canonical) => {
+                            let check = exclusions.check_import(&canonical).and_then(|()| {
+                                if canonical != entry.path() {
+                                    exclusions.check_import(entry.path())?;
+                                }
+                                Ok(())
+                            });
+                            if let Err(error) = check {
+                                if entry.depth() == 0 || !matches!(error, Error::Import(_)) {
+                                    issues.push(ScanIssue {
+                                        path: canonical,
+                                        message: error.to_string(),
+                                    });
+                                }
+                            } else if (is_audio_file(&canonical)
                                 || direct_files.contains(&canonical)
                                 || has_audio_extension(&canonical))
-                                && seen.insert(canonical.clone()) =>
-                        {
-                            files.push(canonical);
+                                && seen.insert(canonical.clone())
+                            {
+                                files.push(canonical);
+                            }
                         }
-                        Ok(_) => {}
                         Err(error) => issues.push(ScanIssue {
                             path: entry.path().to_path_buf(),
                             message: error.to_string(),
@@ -3510,7 +3542,12 @@ mod tests {
         std::fs::create_dir(&directory)?;
         std::fs::write(directory.join("track.flac"), b"not audio")?;
 
-        let (items, issues) = scan_paths(&[directory], false, &NoProgress);
+        let (items, issues) = scan_paths(
+            &Library::open_in_memory()?,
+            &[directory],
+            false,
+            &NoProgress,
+        );
 
         assert!(items.is_empty());
         assert_eq!(issues.len(), 1);

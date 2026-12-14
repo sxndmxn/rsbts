@@ -323,6 +323,11 @@ pub async fn run(
         Library::open(&config.library.database)?
     };
     if !dry_run && !read_only_open {
+        if matches!(&command, Commands::Audit { deep: false })
+            && library.has_retained_file_conflicts()?
+        {
+            return audit(&library, false, output, streams);
+        }
         if output == OutputFormat::Text {
             report_migration(&library, streams)?;
         }
@@ -1371,6 +1376,14 @@ fn audit(
     }
     for issue in report.issues() {
         match issue {
+            AuditIssue::RetainedFileOwnershipConflict {
+                path,
+                asset_id,
+                operation_id,
+            } => {
+                outln!(streams, "Retained file ownership conflict: {} (asset {}, operation {}). Preserve the file for review.",
+                    terminal_safe(path.display()), terminal_safe(asset_id), terminal_safe(operation_id));
+            }
             AuditIssue::DatabaseIntegrity { detail } => {
                 outln!(
                     streams,

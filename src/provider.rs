@@ -6,6 +6,30 @@ use serde::{Deserialize, Serialize};
 use crate::artwork::ArtworkRole;
 use crate::Result;
 
+pub(crate) fn trusted_https(url: &reqwest::Url, host_allowed: fn(&str) -> bool) -> bool {
+    url.scheme() == "https"
+        && url.port().is_none()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.host_str().is_some_and(host_allowed)
+}
+
+pub(crate) fn artwork_redirects(host_allowed: fn(&str) -> bool) -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(move |attempt| {
+        if attempt.previous().len() > 5
+            || !trusted_https(attempt.url(), host_allowed)
+            || !attempt
+                .previous()
+                .first()
+                .is_some_and(|first| trusted_https(first, host_allowed))
+        {
+            attempt.stop()
+        } else {
+            attempt.follow()
+        }
+    })
+}
+
 /// Provider entity families accepted at direct-lookup boundaries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -326,6 +350,45 @@ pub trait MetadataProvider: Send + Sync {
             },
         )
     }
+}
+
+#[cfg(test)]
+pub(crate) async fn check_provider_redirect(client: &reqwest::Client) -> Result<()> {
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+    use tokio::net::TcpListener;
+
+    let source = TcpListener::bind("127.0.0.1:0").await?;
+    let destination = TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://{}/cover", source.local_addr()?);
+    let target = destination.local_addr()?;
+    let redirect = async {
+        let (mut stream, _) = source.accept().await?;
+        let mut lines = BufReader::new(&mut stream).lines();
+        while lines
+            .next_line()
+            .await?
+            .is_some_and(|line| !line.is_empty())
+        {}
+        let response = format!("HTTP/1.1 302 Found\r\nLocation: http://{target}/image\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        stream.write_all(response.as_bytes()).await
+    };
+    let request = async {
+        tokio::select! {
+            response = client.get(url).send() => response.is_ok_and(|r| r.status().is_redirection()),
+            _ = destination.accept() => false,
+        }
+    };
+    let (sent, blocked) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::join!(redirect, request)
+    })
+    .await
+    .map_err(|_error| crate::Error::Provider("local redirect test timed out".into()))?;
+    sent?;
+    assert!(
+        blocked,
+        "provider followed a redirect to another untrusted origin"
+    );
+    Ok(())
 }
 
 #[cfg(test)]

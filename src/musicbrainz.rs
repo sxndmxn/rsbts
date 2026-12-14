@@ -12,9 +12,9 @@ use tokio::sync::Mutex;
 use crate::artwork::ArtworkRole;
 use crate::config::MusicBrainzConfig;
 use crate::provider::{
-    ArtworkCandidate, EditionEvidence, MetadataProvider, ProviderEntityId, ProviderEntityKind,
-    ProviderFailure, ProviderTrack, ReleaseCandidate, ReleaseQuery, SearchPage, TrackCandidate,
-    TrackQuery,
+    artwork_redirects, trusted_https, ArtworkCandidate, EditionEvidence, MetadataProvider,
+    ProviderEntityId, ProviderEntityKind, ProviderFailure, ProviderTrack, ReleaseCandidate,
+    ReleaseQuery, SearchPage, TrackCandidate, TrackQuery,
 };
 use crate::{Error, Result};
 
@@ -25,6 +25,10 @@ const MAX_COVER_ART_BYTES: usize = 20 * 1024 * 1024;
 const MAX_COVER_ART_TOTAL_BYTES: usize = 64 * 1024 * 1024;
 const MAX_COVER_ART_IMAGES: usize = 32;
 const MAX_RETRY_AFTER_SECONDS: u64 = 60;
+
+fn archive_host(host: &str) -> bool {
+    matches!(host, "coverartarchive.org" | "archive.org") || host.ends_with(".archive.org")
+}
 
 pub struct MusicBrainzProvider {
     http: reqwest::Client,
@@ -192,7 +196,7 @@ impl MusicBrainzProvider {
         let http = reqwest::Client::builder()
             .user_agent(&config.user_agent)
             .timeout(Duration::from_secs(30))
-            .redirect(reqwest::redirect::Policy::limited(5))
+            .redirect(artwork_redirects(archive_host))
             .build()
             .map_err(|error| Error::Provider(format!("cannot create HTTP client: {error}")))?;
         let request_interval = Duration::try_from_secs_f64(config.rate_limit_seconds)
@@ -263,12 +267,7 @@ impl MusicBrainzProvider {
     ) -> Result<Option<Vec<u8>>> {
         let parsed = reqwest::Url::parse(url)
             .map_err(|error| Error::Provider(format!("invalid {description} URL: {error}")))?;
-        let host = parsed.host_str().unwrap_or_default();
-        if parsed.scheme() != "https"
-            || !(host == "coverartarchive.org"
-                || host == "archive.org"
-                || host.ends_with(".archive.org"))
-        {
+        if !trusted_https(&parsed, archive_host) {
             return Err(Error::Provider(format!(
                 "refusing untrusted {description} URL"
             )));
@@ -705,6 +704,12 @@ fn append_limited(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn provider_origin_blocks_archive_redirects() -> Result<()> {
+        let provider = MusicBrainzProvider::new(&MusicBrainzConfig::default())?;
+        crate::provider::check_provider_redirect(&provider.http).await
+    }
 
     #[test]
     fn track_number_parser_handles_common_forms() {
