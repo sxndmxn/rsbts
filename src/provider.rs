@@ -289,6 +289,71 @@ pub struct TrackCandidate {
     pub release_external_id: Option<String>,
 }
 
+/// Keep the first result for each identifier, in provider order.
+pub(crate) fn bounded_unique<T, K: Eq + std::hash::Hash>(
+    items: Vec<T>,
+    limit: u32,
+    key: impl Fn(&T) -> K,
+) -> (Vec<T>, bool) {
+    let count = items.len();
+    let mut seen = std::collections::HashSet::new();
+    let kept: Vec<_> = items
+        .into_iter()
+        .filter(|item| seen.insert(key(item)))
+        .take(limit as usize)
+        .collect();
+    let incomplete = kept.len() != count;
+    (kept, incomplete)
+}
+
+pub(crate) async fn bounded_search<T>(
+    limit: u32,
+    search: impl std::future::Future<Output = Result<T>>,
+) -> Result<T> {
+    if !(1..=100).contains(&limit) {
+        return Err(crate::Error::Config(
+            "Search limits must be between 1 and 100.".into(),
+        ));
+    }
+    tokio::time::timeout(std::time::Duration::from_secs(60), search)
+        .await
+        .map_err(|_error| crate::Error::Provider("The search exceeded 60 seconds.".into()))?
+}
+
+pub(crate) fn retry_delay(
+    response: &reqwest::Response,
+    attempt: u32,
+) -> Result<std::time::Duration> {
+    let Some(value) = response.headers().get(reqwest::header::RETRY_AFTER) else {
+        return Ok(exponential_delay(attempt));
+    };
+    let invalid = || {
+        crate::Error::Provider("The Retry-After header is invalid or exceeds 60 seconds.".into())
+    };
+    let text = value.to_str().map_err(|_error| invalid())?.trim();
+    let seconds = if let Ok(seconds) = text.parse::<u64>() {
+        seconds
+    } else {
+        let date = text.strip_suffix("GMT").ok_or_else(invalid)?;
+        let timestamp = jiff::Timestamp::strptime("%a, %d %b %Y %T %z", format!("{date}+0000"))
+            .map_err(|_error| invalid())?;
+        u64::try_from(
+            timestamp
+                .as_second()
+                .saturating_sub(jiff::Timestamp::now().as_second()),
+        )
+        .unwrap_or(0)
+    };
+    if seconds > 60 {
+        return Err(invalid());
+    }
+    Ok(std::time::Duration::from_secs(seconds))
+}
+
+pub(crate) fn exponential_delay(attempt: u32) -> std::time::Duration {
+    std::time::Duration::from_millis(250 * 2_u64.saturating_pow(attempt.min(5)))
+}
+
 #[async_trait]
 pub trait MetadataProvider: Send + Sync {
     fn name(&self) -> &'static str;
@@ -331,6 +396,19 @@ pub trait MetadataProvider: Send + Sync {
 
     fn take_warnings(&self) -> Vec<String> {
         Vec::new()
+    }
+
+    async fn fetch_artwork_for(
+        &self,
+        provider_name: &str,
+        release_id: &str,
+    ) -> Result<Vec<ArtworkCandidate>> {
+        if provider_name != self.name() {
+            return Err(crate::Error::Provider(format!(
+                "Unknown artwork provider {provider_name}"
+            )));
+        }
+        self.fetch_artwork(release_id).await
     }
 
     /// Fetch typed artwork and provenance. Implementations may return several roles.

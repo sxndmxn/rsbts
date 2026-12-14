@@ -38,7 +38,13 @@ fn image_host(host: &str) -> bool {
 
 #[derive(Debug, Deserialize)]
 struct SearchResponse {
+    pagination: Option<Pagination>,
     results: Vec<SearchResult>,
+}
+
+#[derive(Debug, Deserialize)]
+struct Pagination {
+    items: usize,
 }
 
 #[derive(Debug, Deserialize)]
@@ -110,15 +116,20 @@ impl DiscogsProvider {
         })
     }
 
-    async fn reserve_request_slot(&self) {
+    async fn reserve_request_slot(&self) -> Result<()> {
         let scheduled = {
             let mut next = self.next_request.lock().await;
             let now = Instant::now();
             let scheduled = (*next).max(now);
-            *next = scheduled + self.request_interval;
+            *next = scheduled
+                .checked_add(self.request_interval)
+                .ok_or_else(|| {
+                    Error::Config("The provider interval exceeds the clock range.".into())
+                })?;
             scheduled
         };
         tokio::time::sleep_until(tokio::time::Instant::from_std(scheduled)).await;
+        Ok(())
     }
 
     async fn get_with_retry(&self, url: &str) -> Result<Response> {
@@ -151,7 +162,7 @@ impl DiscogsProvider {
     async fn send_with_retry(&self, request: reqwest::RequestBuilder) -> Result<Response> {
         let mut attempt = 0;
         loop {
-            self.reserve_request_slot().await;
+            self.reserve_request_slot().await?;
             let response = request
                 .try_clone()
                 .ok_or_else(|| Error::Provider("cannot repeat Discogs request".into()))?
@@ -161,14 +172,13 @@ impl DiscogsProvider {
                 Ok(value) if !is_transient(value.status()) || attempt >= self.max_retries => {
                     return Ok(value)
                 }
-                Ok(_) | Err(_) if attempt < self.max_retries => {
-                    tokio::time::sleep(Duration::from_millis(
-                        250 * 2_u64.saturating_pow(attempt.min(5)),
-                    ))
-                    .await;
+                Ok(response) => {
+                    tokio::time::sleep(crate::provider::retry_delay(&response, attempt)?).await;
+                }
+                Err(_) if attempt < self.max_retries => {
+                    tokio::time::sleep(crate::provider::exponential_delay(attempt)).await;
                 }
                 Err(error) => return Err(Error::Provider(error.to_string())),
-                Ok(value) => return Ok(value),
             }
             attempt += 1;
         }
@@ -180,7 +190,7 @@ impl DiscogsProvider {
         field: &str,
         value: &str,
         limit: u32,
-    ) -> Result<Vec<u64>> {
+    ) -> Result<(Vec<u64>, bool)> {
         let url = format!(
             "{API_BASE}/database/search?type=release&artist={}&{field}={}&per_page={limit}",
             urlencoding::encode(artist),
@@ -189,11 +199,16 @@ impl DiscogsProvider {
         let response = self.get_with_retry(&url).await?;
         ensure_success(&response, "Discogs search")?;
         let response: SearchResponse = decode_json_limited(response, "Discogs search").await?;
-        Ok(response
-            .results
-            .into_iter()
-            .map(|result| result.id)
-            .collect())
+        let (results, truncated) =
+            crate::provider::bounded_unique(response.results, limit, |r| r.id);
+        let incomplete = truncated
+            || response
+                .pagination
+                .is_some_and(|page| page.items > results.len());
+        Ok((
+            results.into_iter().map(|result| result.id).collect(),
+            incomplete,
+        ))
     }
 
     async fn get_release(&self, id: &str) -> Result<Release> {
@@ -204,7 +219,13 @@ impl DiscogsProvider {
             .get_with_retry(&format!("{API_BASE}/releases/{parsed}"))
             .await?;
         ensure_success(&response, "Discogs release lookup")?;
-        decode_json_limited(response, "Discogs release lookup").await
+        let release: Release = decode_json_limited(response, "Discogs release lookup").await?;
+        if release.id != parsed {
+            return Err(Error::Provider(
+                "Discogs returned a different release.".into(),
+            ));
+        }
+        Ok(release)
     }
 }
 
@@ -215,54 +236,62 @@ impl MetadataProvider for DiscogsProvider {
     }
 
     async fn search_releases(&self, query: &ReleaseQuery, limit: u32) -> Result<SearchPage> {
-        let ids = self
-            .search_ids(&query.artist, "release_title", &query.album, limit)
-            .await?;
-        let requested = ids.len();
-        let mut candidates = Vec::new();
-        let mut errors = Vec::new();
-        let count = requested.max(1);
-        for (index, id) in ids.into_iter().enumerate() {
-            match self.get_release(&id.to_string()).await {
-                Ok(release) => {
-                    let index = index.to_f64().unwrap_or(f64::MAX);
-                    let count = count.to_f64().unwrap_or(f64::MAX);
-                    candidates.push(release_candidate(release, 1.0 - index / count, false));
+        crate::provider::bounded_search(limit, async {
+            let (ids, incomplete) = self
+                .search_ids(&query.artist, "release_title", &query.album, limit)
+                .await?;
+            let requested = ids.len();
+            let mut candidates = Vec::new();
+            let mut errors = Vec::new();
+            let count = requested.max(1);
+            for (index, id) in ids.into_iter().enumerate() {
+                match self.get_release(&id.to_string()).await {
+                    Ok(release) => {
+                        let index = index.to_f64().unwrap_or(f64::MAX);
+                        let count = count.to_f64().unwrap_or(f64::MAX);
+                        candidates.push(release_candidate(release, 1.0 - index / count, false));
+                    }
+                    Err(error) => errors.push(crate::provider::ProviderFailure {
+                        external_id: Some(id.to_string()),
+                        detail: error.to_string(),
+                        retriable: true,
+                    }),
                 }
-                Err(error) => errors.push(crate::provider::ProviderFailure {
-                    external_id: Some(id.to_string()),
-                    detail: error.to_string(),
-                    retriable: true,
-                }),
             }
-        }
-        let resolved = candidates.len();
-        Ok(SearchPage {
-            candidates,
-            requested,
-            resolved,
-            complete: errors.is_empty(),
-            errors,
+            let resolved = candidates.len();
+            Ok(SearchPage {
+                candidates,
+                requested,
+                resolved,
+                complete: !incomplete && errors.is_empty(),
+                errors,
+            })
         })
+        .await
     }
 
     async fn search_tracks(&self, query: &TrackQuery, limit: u32) -> Result<Vec<TrackCandidate>> {
-        let ids = self
-            .search_ids(&query.artist, "track", &query.title, limit)
-            .await?;
-        let mut candidates = Vec::new();
-        for id in ids {
-            let release = self.get_release(&id.to_string()).await?;
-            let release_id = release.id.to_string();
-            let release_artist = release.artists_sort.clone();
-            for track in release.tracklist {
-                if track.title.eq_ignore_ascii_case(&query.title) {
-                    candidates.push(track_candidate(&track, &release_artist, &release_id));
+        crate::provider::bounded_search(limit, async {
+            let (ids, _) = self
+                .search_ids(&query.artist, "track", &query.title, limit)
+                .await?;
+            let mut candidates = Vec::new();
+            for id in ids {
+                let release = self.get_release(&id.to_string()).await?;
+                let release_id = release.id.to_string();
+                let release_artist = release.artists_sort.clone();
+                for track in release.tracklist {
+                    if track.title.eq_ignore_ascii_case(&query.title) {
+                        candidates.push(track_candidate(&track, &release_artist, &release_id));
+                        if candidates.len() == limit as usize {
+                            return Ok(candidates);
+                        }
+                    }
                 }
             }
-        }
-        candidates.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
-        Ok(candidates)
+            Ok(candidates)
+        })
+        .await
     }
 
     async fn lookup_release(&self, id: &ProviderEntityId) -> Result<ReleaseCandidate> {
@@ -292,14 +321,25 @@ impl MetadataProvider for DiscogsProvider {
     }
 
     async fn fetch_cover_art(&self, release_id: &str) -> Result<Option<Vec<u8>>> {
+        Ok(self
+            .fetch_artwork(release_id)
+            .await?
+            .into_iter()
+            .next()
+            .map(|candidate| candidate.bytes().to_vec()))
+    }
+
+    async fn fetch_artwork(
+        &self,
+        release_id: &str,
+    ) -> Result<Vec<crate::provider::ArtworkCandidate>> {
         let release = self.get_release(release_id).await?;
         let Some(image) = release
             .images
             .iter()
             .find(|image| image.image_type == "primary")
-            .or_else(|| release.images.first())
         else {
-            return Ok(None);
+            return Ok(Vec::new());
         };
         let mut response = self
             .send_with_retry(self.image_request(&image.uri)?)
@@ -316,7 +356,14 @@ impl MetadataProvider for DiscogsProvider {
             }
             bytes.extend_from_slice(&chunk);
         }
-        Ok(Some(bytes))
+        Ok(vec![crate::provider::ArtworkCandidate::new(
+            bytes,
+            crate::artwork::ArtworkRole::Front,
+            image.uri.clone(),
+            Some(release_id.to_owned()),
+            true,
+            Some("Discogs artwork. Rights remain with the rights holder.".into()),
+        )?])
     }
 }
 
@@ -447,6 +494,43 @@ async fn decode_json_limited<T: DeserializeOwned>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    async fn local_response(payload: &[u8]) -> Result<Response> {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let provider = DiscogsProvider::new(&DiscogsConfig::default(), "dummy".into())?;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}/fixture", listener.local_addr()?);
+        let serve = async {
+            let (mut socket, _) = listener.accept().await?;
+            let mut bytes = [0; 1024];
+            assert!(socket.read(&mut bytes).await? > 0);
+            socket.write_all(payload).await?;
+            socket.shutdown().await
+        };
+        let request = provider.send_with_retry(provider.images.get(url));
+        let (result, sent) =
+            tokio::join!(tokio::time::timeout(Duration::from_secs(2), request), serve);
+        sent?;
+        result.map_err(|_error| Error::Provider("retried too early".into()))?
+    }
+
+    #[tokio::test]
+    async fn audit_provider_long_retry_does_not_repeat() {
+        let response = local_response(
+            b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 3600\r\nContent-Length: 0\r\n\r\n",
+        )
+        .await;
+        assert!(matches!(response,Err(Error::Provider(detail)) if detail.contains("Retry-After")));
+    }
+
+    #[tokio::test]
+    async fn audit_provider_incomplete_body_is_an_error() -> Result<()> {
+        let response = local_response(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{}").await?;
+        assert!(decode_json_limited::<serde_json::Value>(response, "search")
+            .await
+            .is_err());
+        Ok(())
+    }
 
     #[tokio::test]
     async fn provider_origin_blocks_credentials_before_the_first_request() -> Result<()> {

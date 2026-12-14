@@ -191,9 +191,9 @@ impl MusicBrainzConfig {
                 "musicbrainz.user_agent cannot be empty".into(),
             ));
         }
-        if !self.rate_limit_seconds.is_finite() || self.rate_limit_seconds < 1.0 {
+        if !(1.0..=60.0).contains(&self.rate_limit_seconds) {
             return Err(Error::Config(
-                "musicbrainz.rate_limit_seconds must be finite and at least 1.0".into(),
+                "musicbrainz.rate_limit_seconds must be between 1 and 60".into(),
             ));
         }
         if self.max_retries > 10 {
@@ -357,9 +357,9 @@ fn validate_http_provider(
     if user_agent.trim().is_empty() {
         return Err(Error::Config(format!("{name}.user_agent cannot be empty")));
     }
-    if !rate_limit_seconds.is_finite() || rate_limit_seconds < 1.0 {
+    if !(1.0..=60.0).contains(&rate_limit_seconds) {
         return Err(Error::Config(format!(
-            "{name}.rate_limit_seconds must be finite and at least 1.0"
+            "{name}.rate_limit_seconds must be between 1 and 60"
         )));
     }
     if max_retries > 10 {
@@ -427,6 +427,17 @@ mod tests {
         assert_eq!(config.library.directory, temporary.path().join("music"));
         assert!(!temporary.path().join("data").exists());
         Ok(())
+    }
+
+    #[test]
+    fn audit_provider_scheduling_rejects_extreme_intervals() {
+        for seconds in [60.1, 1.0e19] {
+            let mut config = Config::default();
+            config.musicbrainz.rate_limit_seconds = seconds;
+            config.discogs.rate_limit_seconds = seconds;
+            assert!(config.musicbrainz.validate().is_err());
+            assert!(config.discogs.validate().is_err());
+        }
     }
 
     #[test]

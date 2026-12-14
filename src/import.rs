@@ -623,14 +623,16 @@ impl<'a> ImportPlanner<'a> {
         };
         match self
             .provider
-            .fetch_artwork(&candidate.release.external_id)
+            .fetch_artwork_for(&candidate.release.provider, &candidate.release.external_id)
             .await
         {
             Ok(candidates) => {
-                let Some(candidate_artwork) = candidates
-                    .into_iter()
-                    .find(|artwork| artwork.role() == &ArtworkRole::Front)
-                else {
+                let Some(candidate_artwork) = candidates.into_iter().find(|artwork| {
+                    artwork.role() == &ArtworkRole::Front
+                        && artwork.exact_release()
+                        && artwork.provider_release_id()
+                            == Some(candidate.release.external_id.as_str())
+                }) else {
                     return Ok(None);
                 };
                 let bytes = candidate_artwork.bytes().to_vec();
@@ -668,7 +670,7 @@ impl<'a> ImportPlanner<'a> {
                     let content_hash = blake3::hash(&bytes).to_hex().to_string();
                     let provenance = ArtworkProvenance {
                         role: candidate_artwork.role().clone(),
-                        source_provider: Some(self.provider.name().into()),
+                        source_provider: Some(candidate.release.provider.clone()),
                         source_reference: Some(candidate_artwork.source_reference().into()),
                         provider_release_id: candidate_artwork
                             .provider_release_id()
