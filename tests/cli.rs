@@ -527,7 +527,7 @@ fn file_command_fixture(
     library.import_migrated_groups(&[(None, vec![item])])?;
     assert_eq!(
         library
-            .verify_items(&rsbts::query::Query::all(), &library_directory)?
+            .verify_selected(&rsbts::query::Query::all(), &library_directory, true)?
             .verified,
         1
     );
@@ -1038,7 +1038,7 @@ fn machine_output_is_parseable_and_projection_previews_are_read_only(
         ],
     )?;
     drop(connection);
-    assert_success(&run(&config_path, &["verify"])?);
+    assert_success(&run(&config_path, &["verify", "--adopt"])?);
 
     let connection = Connection::open(&database_path)?;
     let (item_id, asset_id): (i64, String) = connection.query_row(
@@ -1200,7 +1200,7 @@ fn disposable_cli_workflow_is_atomic_and_confirmation_safe(
     assert!(String::from_utf8_lossy(&output.stdout).contains("Tracks: 0"));
 
     let track_path = temporary.path().join("disposable-track.flac");
-    std::fs::write(&track_path, b"synthetic test bytes")?;
+    std::fs::copy("tests/fixtures/formats/flac.flac", &track_path)?;
     let connection = Connection::open(&database_path)?;
     connection.execute(
         "INSERT INTO albums (album, albumartist, year, added)
@@ -1227,7 +1227,7 @@ fn disposable_cli_workflow_is_atomic_and_confirmation_safe(
     assert_eq!(output.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&output.stdout).contains("Missing managed asset"));
 
-    let output = run(&config_path, &["verify", "artist:=Test Artist"])?;
+    let output = run(&config_path, &["verify", "--adopt", "artist:=Test Artist"])?;
     assert_success(&output);
     assert!(String::from_utf8_lossy(&output.stdout).contains("Verified 1 asset(s)"));
 
@@ -1460,7 +1460,7 @@ fn native_tag_aliases_and_unknown_values_survive_cli_update_and_write(
         } else {
             assert_eq!(item.extended.composers, [] as [String; 0]);
         }
-        assert_success(&run(&config, &["verify"])?);
+        assert_success(&run(&config, &["verify", "--adopt"])?);
         assert_success(&run(
             &config,
             &["modify", "--yes", "title:=Track", "genre=Test Genre"],
@@ -1499,7 +1499,7 @@ fn native_tag_aliases_and_unknown_values_survive_cli_update_and_write(
                 .is_some_and(|message| message.contains("conflicting values")));
             assert_eq!(std::fs::read(&database)?, database_before);
             std::fs::write(&path, original)?;
-            assert_success(&run(&config, &["verify"])?);
+            assert_success(&run(&config, &["verify", "--adopt"])?);
         }
         assert_success(&run(&config, &["rm", "--delete", "--yes", "title:=Track"])?);
         assert!(!path.exists());
@@ -1547,5 +1547,97 @@ fn import_reports_invalid_utf8_paths_without_writing() -> Result<(), Box<dyn std
         assert!(!temporary.path().join("library.db").exists());
         assert!(!temporary.path().join("organized").exists());
     }
+    Ok(())
+}
+
+#[test]
+fn migration_does_not_claim_a_replacement() -> Result<(), Box<dyn std::error::Error>> {
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("track.flac");
+    std::fs::copy("tests/fixtures/formats/flac.flac", &path)?;
+    let item = rsbts::tags::read_tags(&path)?;
+    std::fs::write(&path, b"private note")?;
+    let mut lib = rsbts::db::Library::open(&tmp.path().join("test.db"))?;
+    lib.import_migrated_groups(&[(None, vec![item])])?;
+    let query = rsbts::query::Query::all();
+    assert!(rsbts::remove::RemovalPlan::build(&lib, &query, true).is_err());
+    assert_eq!(lib.verify_selected(&query, tmp.path(), true)?.verified, 0);
+    assert_eq!(std::fs::read(&path)?, b"private note");
+    std::fs::remove_file(&path)?;
+    assert_eq!(lib.verify_selected(&query, tmp.path(), true)?.verified, 0);
+    std::fs::copy("tests/fixtures/formats/flac.flac", &path)?;
+    assert_eq!(lib.verify_items(&query, tmp.path())?.verified, 0);
+    assert_eq!(lib.verify_selected(&query, tmp.path(), true)?.verified, 1);
+    assert!(rsbts::remove::RemovalPlan::build(&lib, &query, true).is_ok());
+    Ok(())
+}
+
+#[test]
+fn empty_mutating_filters_never_create_a_catalog() -> Result<(), Box<dyn std::error::Error>> {
+    let temp = tempfile::tempdir()?;
+    let config = temp.path().join("config.toml");
+    std::fs::write(
+        &config,
+        "[library]\ndatabase='library.db'\ndirectory='music'\n",
+    )?;
+    for term in ["title::", "id:.."] {
+        for args in [
+            vec!["rm", "--delete", "--yes", term],
+            vec!["modify", "--yes", term, "title=abc"],
+            vec!["write", "--yes", term],
+            vec!["move", "--yes", term],
+            vec!["update", term],
+            vec!["verify", term],
+        ] {
+            assert!(!run(&config, &args)?.status.success(), "{args:?}");
+            assert!(!temp.path().join("library.db").exists(), "{args:?}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn dry_run_does_not_create_wal_companions() -> Result<(), Box<dyn std::error::Error>> {
+    let temp = tempfile::tempdir()?;
+    let db = temp.path().join("library.db");
+    let config = temp.path().join("config.toml");
+    std::fs::write(
+        &config,
+        "[library]\ndatabase='library.db'\ndirectory='music'\n",
+    )?;
+    drop(rsbts::db::Library::open(&db)?);
+    Connection::open(&db)?.pragma_update(None, "journal_mode", "WAL")?;
+    let before = std::fs::read(&db)?;
+    let result = run(&config, &["modify", "id:1", "title=plan", "--dry-run"])?;
+    assert!(!temp.path().join("library.db-shm").exists());
+    assert!(!temp.path().join("library.db-wal").exists());
+    assert_eq!(std::fs::read(db)?, before);
+    assert!(!result.status.success());
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn broken_output_cancels_mutation() -> Result<(), Box<dyn std::error::Error>> {
+    use std::os::unix::net::UnixStream;
+    let temp = tempfile::tempdir()?;
+    let (config, path) = file_command_fixture(temp.path())?;
+    let (reader, writer) = UnixStream::pair()?;
+    drop(reader);
+    let fd: std::os::fd::OwnedFd = writer.into();
+    let result = Command::new(env!("CARGO_BIN_EXE_rsbts"))
+        .arg("--config")
+        .arg(&config)
+        .args(["rm", "--delete", "--yes", "id:1"])
+        .stdout(std::process::Stdio::from(fd))
+        .output()?;
+    assert!(!result.status.success());
+    assert!(path.exists());
+    assert_eq!(
+        rsbts::db::Library::open(&temp.path().join("library.db"))?
+            .stats()?
+            .tracks,
+        1
+    );
     Ok(())
 }

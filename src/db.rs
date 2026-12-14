@@ -36,7 +36,7 @@ pub struct Library {
     pub(crate) conn: Connection,
     path: Option<PathBuf>,
     migration_report: MigrationReport,
-    _lease: Option<CollectionLease>,
+    lease: Option<CollectionLease>,
 }
 
 /// Validate `field=value` modifications without opening a library or changing any rows.
@@ -145,6 +145,9 @@ pub enum AuditIssue {
         path: PathBuf,
         asset_id: String,
         operation_id: String,
+    },
+    IncompatibleCatalogLink {
+        item_id: i64,
     },
 }
 
@@ -365,7 +368,7 @@ impl Library {
             conn,
             path: Some(path.to_path_buf()),
             migration_report,
-            _lease: Some(lease),
+            lease: Some(lease),
         };
         if needs_size_backfill {
             library.backfill_file_sizes()?;
@@ -378,7 +381,16 @@ impl Library {
     /// Missing and legacy databases use in-memory views. Setup finishes before writes are disabled.
     /// A current schema is opened read-only without copying the database.
     pub fn open_snapshot(path: &Path) -> Result<Self> {
-        if path.exists() || path.is_symlink() {
+        if journal_entry_exists(path)? {
+            use std::io::Read as _;
+            let mut header = [0; 20];
+            let mut input = std::fs::File::open(path)?;
+            if input.metadata()?.len() >= 20 {
+                input.read_exact(&mut header)?;
+                if header[18] == 2 || header[19] == 2 {
+                    return Err(Error::Operation("Cannot preview a catalog in WAL mode without risking changes to its companion files. Use a consistent backup in DELETE mode.".into()));
+                }
+            }
             let source =
                 Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
             configure_connection(&source)?;
@@ -388,7 +400,7 @@ impl Library {
                     conn: source,
                     path: Some(path.to_path_buf()),
                     migration_report,
-                    _lease: None,
+                    lease: None,
                 });
             }
             let mut conn = Connection::open_in_memory()?;
@@ -403,7 +415,7 @@ impl Library {
                 conn,
                 path: None,
                 migration_report,
-                _lease: None,
+                lease: None,
             };
             if needs_size_backfill {
                 library.backfill_file_sizes()?;
@@ -420,7 +432,7 @@ impl Library {
             conn,
             path: None,
             migration_report,
-            _lease: None,
+            lease: None,
         })
     }
 
@@ -434,7 +446,7 @@ impl Library {
             conn,
             path: Some(path.to_path_buf()),
             migration_report,
-            _lease: None,
+            lease: None,
         })
     }
 
@@ -446,7 +458,7 @@ impl Library {
             conn,
             path: None,
             migration_report,
-            _lease: None,
+            lease: None,
         })
     }
 
@@ -550,10 +562,45 @@ impl Library {
             issues.push(AuditIssue::OrphanedItem { item_id, album_id });
         }
 
+        self.audit_search_index(&mut issues)?;
+        let mut links=self.conn.prepare("SELECT i.id FROM items i
+            LEFT JOIN albums a ON a.id=i.album_id LEFT JOIN recordings r ON r.id=i.recording_id
+            LEFT JOIN release_tracks t ON t.id=i.release_track_id LEFT JOIN media m ON m.id=t.medium_id
+            LEFT JOIN releases e ON e.id=a.canonical_release_id
+            WHERE (i.recording_id IS NOT NULL AND r.title IS NOT i.title)
+               OR (i.release_track_id IS NOT NULL AND (t.title IS NOT i.title OR t.recording_id IS NOT i.recording_id OR m.release_id IS NOT a.canonical_release_id OR m.position IS NOT COALESCE(i.disc,1)))
+               OR (a.canonical_release_id IS NOT NULL AND e.title IS NOT i.album)")?;
+        for id in links.query_map([], |row| row.get(0))? {
+            issues.push(AuditIssue::IncompatibleCatalogLink { item_id: id? });
+        }
+        self.audit_assets(&mut issues)?;
+        Ok(AuditReport {
+            issues: issues.values,
+            omitted: issues.omitted,
+        })
+    }
+
+    fn audit_search_index(&self, issues: &mut AuditIssues) -> Result<()> {
         // A normal SELECT from an external-content FTS5 table reads rows from `items`, so a
         // join cannot reveal drift in the actual index. Rank 1 asks FTS5 to compare its index
         // against that content table without changing either one.
-        if let Err(error) = self.conn.execute(
+        let mut copy;
+        let check = if self.conn.is_readonly(rusqlite::MAIN_DB)?
+            || self
+                .conn
+                .pragma_query_value(None, "query_only", |row| row.get::<_, bool>(0))?
+        {
+            copy = Connection::open_in_memory()?;
+            rusqlite::backup::Backup::new(&self.conn, &mut copy)?.run_to_completion(
+                256,
+                Duration::from_millis(5),
+                None,
+            )?;
+            &copy
+        } else {
+            &self.conn
+        };
+        if let Err(error) = check.execute(
             "INSERT INTO items_fts(items_fts, rank) VALUES('integrity-check', 1)",
             [],
         ) {
@@ -561,11 +608,7 @@ impl Library {
                 detail: error.to_string(),
             });
         }
-        self.audit_assets(&mut issues)?;
-        Ok(AuditReport {
-            issues: issues.values,
-            omitted: issues.omitted,
-        })
+        Ok(())
     }
 
     #[allow(clippy::too_many_lines)]
@@ -610,6 +653,9 @@ impl Library {
                 has_owner,
             ) = row?;
             if !managed {
+                if has_owner && verification_state == "unverified" {
+                    issues.push(AuditIssue::UnverifiedAsset { asset_id, path });
+                }
                 continue;
             }
             if !has_owner {
@@ -756,6 +802,22 @@ impl Library {
         })
     }
 
+    fn check_move_cleanup(&self, operation: &PendingOperation) -> Result<()> {
+        if operation.kind == OperationKind::ImportMove
+            && matches!(operation.state.as_str(), "db-committed" | "cleanup-pending")
+        {
+            for file in operation.files.iter().filter(|f| f.role == "track") {
+                self.require_path_root_mutation(&file.source)?;
+                if self.is_managed_source(&file.source)? {
+                    return Err(Error::Recovery(
+                        "The move source has an active owner.".into(),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Reconcile journaled filesystem operations. This method is explicit for library callers.
     pub fn recover_pending(&mut self) -> Result<RecoveryReport> {
         self.recover_interrupted_provider_jobs()?;
@@ -765,7 +827,8 @@ impl Library {
             let result = if operation.kind == OperationKind::PurgeDelete {
                 self.recover_purge(&operation)
             } else {
-                recover_operation(&operation)
+                self.check_move_cleanup(&operation)
+                    .and_then(|()| recover_operation(&operation))
             };
             match result {
                 Ok(()) => {
@@ -987,12 +1050,23 @@ impl Library {
         Ok(albums)
     }
 
-    /// Establish or refresh persistent ownership evidence for selected files.
+    /// Refresh evidence for existing managed files without adopting legacy paths.
     pub fn verify_items(
         &mut self,
         query: &Query,
         configured_root: &Path,
     ) -> Result<VerificationReport> {
+        self.verify_selected(query, configured_root, false)
+    }
+
+    /// Refresh known assets. An explicit adoption decision permits verified legacy audio.
+    pub fn verify_selected(
+        &mut self,
+        query: &Query,
+        configured_root: &Path,
+        adopt: bool,
+    ) -> Result<VerificationReport> {
+        let exclusions = self.import_exclusions()?;
         let items = self.query_items_bounded(query, 9_999)?;
         let mut prepared = Vec::new();
         let mut report = VerificationReport::default();
@@ -1000,7 +1074,44 @@ impl Library {
             let Some(item_id) = item.id else {
                 continue;
             };
+            let prior = self.conn.query_row("SELECT a.id,a.absolute_path,a.managed,a.verification_state FROM assets a JOIN item_assets ia ON ia.asset_id=a.id WHERE ia.item_id=?1 AND ia.relationship='audio'",[item_id],|row| Ok((row.get::<_,String>(0)?,PathBuf::from(row.get::<_,String>(1)?),row.get::<_,bool>(2)?,row.get::<_,String>(3)?))).optional()?;
+            let adopting = prior
+                .as_ref()
+                .is_none_or(|(_, _, managed, state)| !managed || state == "unverified");
+            if let Some((id, path, _, _)) = &prior {
+                if path != &item.path {
+                    return Err(Error::Import(
+                        "The item path differs from the asset path.".into(),
+                    ));
+                }
+                self.require_asset_root_mutation(id)?;
+            }
+            if adopting {
+                self.require_path_root_mutation(&item.path)?;
+                if !adopt {
+                    report.skipped.push((
+                        item_id,
+                        item.path,
+                        "Review ownership and use verify --adopt to claim this audio.".into(),
+                    ));
+                    continue;
+                }
+                exclusions.check_import(&item.path)?;
+            }
             match prepare_asset(&item.path, "audio") {
+                Ok(asset)
+                    if adopting
+                        && asset.verification_state == "verified"
+                        && (asset.media_json.is_none()
+                            || item.path.is_symlink()
+                            || asset.audio_essence_hash.is_none()) =>
+                {
+                    report.skipped.push((
+                        item_id,
+                        item.path,
+                        "Cannot adopt this file. Verify regular, decodable audio first.".into(),
+                    ));
+                }
                 Ok(asset) if asset.verification_state == "verified" => {
                     let root = item
                         .path
@@ -1019,7 +1130,6 @@ impl Library {
 
         let transaction = self.conn.transaction()?;
         for (item_id, asset, root) in prepared {
-            let root_id = find_or_insert_root(&transaction, root.as_deref())?;
             let existing = transaction
                 .query_row(
                     "SELECT asset_id FROM item_assets
@@ -1029,8 +1139,9 @@ impl Library {
                 )
                 .optional()?;
             if let Some(asset_id) = existing {
-                update_asset(&transaction, &asset_id, &root_id, root.as_deref(), &asset)?;
+                update_asset(&transaction, &asset_id, &asset)?;
             } else {
+                let root_id = find_or_insert_root(&transaction, root.as_deref())?;
                 let asset_id = insert_asset(&transaction, &root_id, root.as_deref(), &asset)?;
                 transaction.execute(
                     "INSERT INTO item_assets (item_id, asset_id, relationship)
@@ -1139,13 +1250,13 @@ impl Library {
         }
         let transaction = self.conn.unchecked_transaction()?;
         for (id, item) in items {
-            let (track_identity_changed, release_identity_changed): (bool, bool) = transaction
+            let (track_identity_changed, release_identity_changed,artist_changed,album_artist_changed): (bool, bool,bool,bool) = transaction
                 .query_row(
                     "SELECT
                         NOT (title IS ?1 AND artist IS ?2 AND track IS ?6 AND disc IS ?7),
                         NOT (album IS ?3
                              AND COALESCE(albumartist, artist) IS COALESCE(?4, ?2)
-                             AND year IS ?5)
+                             AND year IS ?5), artist IS NOT ?2, COALESCE(albumartist,artist) IS NOT COALESCE(?4,?2)
                      FROM items WHERE id = ?8 AND path = ?9",
                     params![
                         item.title,
@@ -1158,7 +1269,7 @@ impl Library {
                         id,
                         path_to_storage(&item.path)?,
                     ],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
+                    |row| Ok((row.get(0)?, row.get(1)?,row.get(2)?,row.get(3)?)),
                 )
                 .optional()?
                 .ok_or_else(|| {
@@ -1209,6 +1320,8 @@ impl Library {
                 *id,
                 track_identity_changed,
                 release_identity_changed,
+                artist_changed,
+                album_artist_changed,
             )?;
             save_tag_metadata_snapshot(&transaction, *id, &item.extended)?;
         }
@@ -1308,6 +1421,9 @@ impl Library {
                 *id,
                 invalidates_track_identity,
                 invalidate_release_ids,
+                modifies_artist,
+                modifications.iter().any(|m| m.column == "albumartist")
+                    || (modifies_artist && invalidate_release_ids),
             )?;
             synchronize_modified_metadata(&transaction, *id, &modifications)?;
             modified_ids.push(*id);
@@ -1317,6 +1433,29 @@ impl Library {
         }
         transaction.commit()?;
         Ok(modified_ids.len())
+    }
+
+    pub(crate) fn require_persistent(&self) -> Result<()> {
+        if self.lease.is_none() || self.path.is_none() {
+            return Err(Error::Lease(
+                "File changes require a persistent catalog with an exclusive lock.".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn require_unreserved_path(&self, path: &Path) -> Result<()> {
+        if self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM assets WHERE absolute_path=?1)",
+            [path_to_storage(path)?],
+            |r| r.get::<_, bool>(0),
+        )? {
+            return Err(Error::Import(format!(
+                "An existing asset reserves {}. Choose another destination.",
+                path.display()
+            )));
+        }
+        Ok(())
     }
 
     pub(crate) fn is_managed_source(&self, path: &Path) -> Result<bool> {
@@ -1358,7 +1497,14 @@ impl Library {
             for item in items {
                 validate_item_metadata(item)?;
             }
-            prepared_groups.push(prepare_import_assets(album.as_ref(), items)?);
+            let mut assets = items
+                .iter()
+                .map(|i| unverified_asset(&i.path, "audio"))
+                .collect::<Vec<_>>();
+            if let Some(path) = album.as_ref().and_then(|a| a.artpath.as_ref()) {
+                assets.push(unverified_asset(path, "artwork"));
+            }
+            prepared_groups.push(assets);
         }
 
         let transaction = self.conn.transaction()?;
@@ -1369,21 +1515,24 @@ impl Library {
                 .map(|album| find_or_insert_album(&transaction, album))
                 .transpose()?;
             let release_id = match (album_id, album.as_ref()) {
-                (Some(album_id), Some(album)) => {
-                    Some(ensure_normalized_album(&transaction, album_id, album)?)
-                }
+                (Some(album_id), Some(album)) => Some(ensure_normalized_album(
+                    &transaction,
+                    album_id,
+                    album,
+                    None,
+                )?),
                 _ => None,
             };
             for (item, asset) in items.iter().zip(&prepared_assets[..items.len()]) {
                 let item_id = insert_item(&transaction, item, album_id, item.mtime)?;
                 let (release_track_id, recording_id) = if let Some(release_id) = &release_id {
                     let (release_track_id, recording_id) =
-                        ensure_normalized_item(&transaction, item_id, release_id, item)?;
+                        ensure_normalized_item(&transaction, item_id, release_id, item, None)?;
                     (Some(release_track_id), recording_id)
                 } else {
                     (
                         None,
-                        ensure_normalized_singleton(&transaction, item_id, item)?,
+                        ensure_normalized_singleton(&transaction, item_id, item, None)?,
                     )
                 };
                 let asset_id = insert_asset(&transaction, &root_id, None, asset)?;
@@ -1508,6 +1657,30 @@ impl Library {
                 |row| row.get(0),
             )
             .map_err(Into::into)
+    }
+
+    /// Adopt a specific legacy album picture after checking its owner and media.
+    pub fn adopt_album_artwork(&mut self, album_id: i64, path: &Path) -> Result<()> {
+        let id:String=self.conn.query_row("SELECT a.id FROM assets a JOIN album_assets aa ON a.id=aa.asset_id
+            WHERE a.absolute_path=?1 AND aa.album_id=?2 AND a.role='artwork' AND a.verification_state='unverified'
+            AND (SELECT count(*) FROM album_assets WHERE asset_id=a.id)=1",params![path_to_storage(path)?,album_id],|row|row.get(0))?;
+        self.require_asset_root_mutation(&id)?;
+        self.import_exclusions()?.check_import(path)?;
+        let root = AnchoredRoot::open(
+            path.parent()
+                .ok_or_else(|| Error::Artwork("Missing artwork directory.".into()))?,
+        )?;
+        let bytes = crate::artwork::read_artwork(&root, path)?;
+        let image = crate::artwork::validate_artwork(&bytes)?;
+        let asset = prepare_asset(path, "artwork")?;
+        if asset.sha256.as_deref() != Some(image.sha256()) || !root.entry_metadata(path)?.is_file()
+        {
+            return Err(Error::Artwork("The artwork changed.".into()));
+        }
+        let transaction = self.conn.transaction()?;
+        update_asset(&transaction, &id, &asset)?;
+        transaction.commit()?;
+        Ok(())
     }
 
     pub(crate) fn verified_assets_for_album(
@@ -1947,6 +2120,7 @@ impl Library {
         failpoints::hit("db.staged-file-full-evidence")
     }
 
+    #[cfg(test)]
     pub(crate) fn commit_import(
         &mut self,
         operation_id: &str,
@@ -1956,6 +2130,7 @@ impl Library {
         self.commit_import_at_root_with_artwork(operation_id, album, items, None, None)
     }
 
+    #[cfg(test)]
     pub(crate) fn commit_import_at_root_with_artwork(
         &mut self,
         operation_id: &str,
@@ -1963,6 +2138,26 @@ impl Library {
         items: &[Item],
         library_root: Option<&Path>,
         original_artwork: Option<&ArtworkAssetMetadata>,
+    ) -> Result<Option<i64>> {
+        self.commit_selected_import(
+            operation_id,
+            album,
+            items,
+            library_root,
+            original_artwork,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_lines)] // One transaction commits ownership, provenance, and the journal.
+    pub(crate) fn commit_selected_import(
+        &mut self,
+        operation_id: &str,
+        album: Option<&Album>,
+        items: &[Item],
+        library_root: Option<&Path>,
+        original_artwork: Option<&ArtworkAssetMetadata>,
+        selection: Option<&crate::import::ProviderSelection>,
     ) -> Result<Option<i64>> {
         let prepared_assets = prepare_import_assets(album, items)?;
         let prepared_original = original_artwork
@@ -1974,27 +2169,38 @@ impl Library {
             prepared_assets.iter().chain(&prepared_original),
         )?;
         let transaction = self.conn.transaction()?;
+        let evidence = selection
+            .map(|selected| record_selection(&transaction, selected))
+            .transpose()?;
         let root_id = find_or_insert_root(&transaction, library_root)?;
         let album_id = album
             .map(|album| find_or_insert_album(&transaction, album))
             .transpose()?;
         let release_id = match (album_id, album) {
-            (Some(album_id), Some(album)) => {
-                Some(ensure_normalized_album(&transaction, album_id, album)?)
-            }
+            (Some(album_id), Some(album)) => Some(ensure_normalized_album(
+                &transaction,
+                album_id,
+                album,
+                evidence.as_ref(),
+            )?),
             _ => None,
         };
         for (item, asset) in items.iter().zip(&prepared_assets[..items.len()]) {
             let mtime = asset.mtime.unwrap_or(item.mtime);
             let item_id = insert_item(&transaction, item, album_id, mtime)?;
             let (release_track_id, recording_id) = if let Some(release_id) = &release_id {
-                let (release_track_id, recording_id) =
-                    ensure_normalized_item(&transaction, item_id, release_id, item)?;
+                let (release_track_id, recording_id) = ensure_normalized_item(
+                    &transaction,
+                    item_id,
+                    release_id,
+                    item,
+                    evidence.as_ref(),
+                )?;
                 (Some(release_track_id), recording_id)
             } else {
                 (
                     None,
-                    ensure_normalized_singleton(&transaction, item_id, item)?,
+                    ensure_normalized_singleton(&transaction, item_id, item, evidence.as_ref())?,
                 )
             };
             let asset_id = insert_asset(&transaction, &root_id, library_root, asset)?;
@@ -2689,7 +2895,7 @@ fn reconcile_album_membership(transaction: &Transaction<'_>, ids: &[i64]) -> Res
         let album_id = transaction
             .query_row(
                 "SELECT id FROM albums
-                 WHERE album = ?1 AND albumartist = ?2 AND year IS ?3 LIMIT 1",
+                 WHERE album = ?1 AND albumartist = ?2 AND year IS ?3 AND external_release_id IS NULL LIMIT 1",
                 params![album_name, albumartist, year],
                 |row| row.get(0),
             )
@@ -2725,12 +2931,25 @@ fn reconcile_album_membership(transaction: &Transaction<'_>, ids: &[i64]) -> Res
     Ok(())
 }
 
+#[allow(clippy::fn_params_excessive_bools)] // Each flag identifies a distinct type of external ID.
 fn invalidate_external_ids(
     transaction: &Transaction<'_>,
     item_id: i64,
     track_identity: bool,
     release_identity: bool,
+    artist_changed: bool,
+    album_artist_changed: bool,
 ) -> Result<()> {
+    if artist_changed || album_artist_changed {
+        transaction.execute("DELETE FROM library_external_ids WHERE entity_type='item' AND entity_id=?1 AND ((?2 AND kind='artist') OR (?3 AND kind IN ('album-artist','album_artist')))",params![item_id,artist_changed,album_artist_changed])?;
+    }
+    if track_identity || release_identity {
+        // Keep prior edition evidence intact for other files that share the old release.
+        let item =
+            transaction.query_row("SELECT * FROM items WHERE id=?1", [item_id], row_to_item)?;
+        let recording = ensure_normalized_singleton(transaction, item_id, &item, None)?;
+        transaction.execute("UPDATE recording_assets SET recording_id=?1,release_track_id=NULL WHERE asset_id IN (SELECT asset_id FROM item_assets WHERE item_id=?2 AND relationship='audio') AND relationship='audio'",params![recording,item_id])?;
+    }
     if track_identity {
         transaction.execute(
             "DELETE FROM library_external_ids
@@ -2742,7 +2961,7 @@ fn invalidate_external_ids(
     if release_identity {
         transaction.execute(
             "DELETE FROM library_external_ids
-             WHERE entity_type = 'item' AND entity_id = ?1 AND kind IN ('release', 'legacy')",
+             WHERE entity_type = 'item' AND entity_id = ?1 AND kind IN ('release', 'legacy','release-track','release_track','release-group','release_group')",
             [item_id],
         )?;
     }
@@ -2815,6 +3034,16 @@ fn configure_connection(conn: &Connection) -> Result<()> {
     conn.pragma_update(None, "foreign_keys", "ON")?;
     conn.busy_timeout(Duration::from_secs(5))?;
     conn.create_scalar_function(
+        "unicode_fold",
+        1,
+        rusqlite::functions::FunctionFlags::SQLITE_DETERMINISTIC,
+        |context| {
+            Ok(context
+                .get::<Option<String>>(0)?
+                .map(|s| crate::naming::collision_key(&s)))
+        },
+    )?;
+    conn.create_scalar_function(
         "regexp",
         2,
         rusqlite::functions::FunctionFlags::SQLITE_DETERMINISTIC,
@@ -2847,7 +3076,7 @@ fn find_or_insert_album(transaction: &Transaction<'_>, album: &Album) -> Result<
         transaction
             .query_row(
                 "SELECT id FROM albums
-                 WHERE album = ?1 AND albumartist = ?2 AND year IS ?3 LIMIT 1",
+                 WHERE album = ?1 AND albumartist = ?2 AND year IS ?3 AND external_release_id IS NULL LIMIT 1",
                 params![album.album, album.albumartist, album.year],
                 |row| row.get(0),
             )
@@ -3266,6 +3495,7 @@ fn ensure_normalized_album(
     transaction: &Transaction<'_>,
     album_id: i64,
     album: &Album,
+    evidence: Option<&ClaimSource>,
 ) -> Result<String> {
     if let Some(existing) = transaction.query_row(
         "SELECT canonical_release_id FROM albums WHERE id = ?1",
@@ -3337,16 +3567,31 @@ fn ensure_normalized_album(
             ],
         )?;
     }
-    insert_local_claim(
+    insert_import_claim(
         transaction,
         "release-group",
         &release_group_id,
         "title",
         &album.album,
+        evidence,
     )?;
-    insert_local_claim(transaction, "release", &release_id, "title", &album.album)?;
+    insert_import_claim(
+        transaction,
+        "release",
+        &release_id,
+        "title",
+        &album.album,
+        evidence,
+    )?;
     if let Some(date) = &release_date {
-        insert_local_claim(transaction, "release", &release_id, "release-date", date)?;
+        insert_import_claim(
+            transaction,
+            "release",
+            &release_id,
+            "release-date",
+            date,
+            evidence.filter(|e| e.year),
+        )?;
     }
     transaction.execute(
         "UPDATE albums SET canonical_release_id = ?1 WHERE id = ?2",
@@ -3361,6 +3606,7 @@ fn ensure_normalized_item(
     item_id: i64,
     release_id: &str,
     item: &Item,
+    evidence: Option<&ClaimSource>,
 ) -> Result<(String, String)> {
     let disc = item.disc.unwrap_or(1).max(1);
     let medium_id = transaction
@@ -3467,19 +3713,21 @@ fn ensure_normalized_item(
         "UPDATE items SET release_track_id = ?1, recording_id = ?2 WHERE id = ?3",
         params![release_track_id, recording_id, item_id],
     )?;
-    insert_local_claim(
+    insert_import_claim(
         transaction,
         "recording",
         &recording_id,
         "title",
         &item.title,
+        evidence,
     )?;
-    insert_local_claim(
+    insert_import_claim(
         transaction,
         "release-track",
         &release_track_id,
         "title",
         &item.title,
+        evidence,
     )?;
     Ok((release_track_id, recording_id))
 }
@@ -3488,6 +3736,7 @@ fn ensure_normalized_singleton(
     transaction: &Transaction<'_>,
     item_id: i64,
     item: &Item,
+    evidence: Option<&ClaimSource>,
 ) -> Result<String> {
     let recording_id = if let Some(external) = &item.track_external_id {
         transaction
@@ -3538,12 +3787,13 @@ fn ensure_normalized_singleton(
         "UPDATE items SET release_track_id = NULL, recording_id = ?1 WHERE id = ?2",
         params![recording_id, item_id],
     )?;
-    insert_local_claim(
+    insert_import_claim(
         transaction,
         "recording",
         &recording_id,
         "title",
         &item.title,
+        evidence,
     )?;
     Ok(recording_id)
 }
@@ -3598,12 +3848,60 @@ fn attach_single_artist_credit(
     Ok(())
 }
 
-fn insert_local_claim(
+struct ClaimSource {
+    provider: String,
+    reference: String,
+    year: bool,
+}
+
+fn record_selection(
+    tx: &Transaction<'_>,
+    selected: &crate::import::ProviderSelection,
+) -> Result<ClaimSource> {
+    let candidate = &selected.candidate;
+    let provider = &candidate.provider;
+    let reference = if selected.singleton {
+        format!(
+            "track:{}",
+            candidate
+                .tracks
+                .first()
+                .map_or("", |t| t.external_id.as_str())
+        )
+    } else {
+        format!("release:{}", candidate.external_id)
+    };
+    let payload =
+        serde_json::to_vec(&serde_json::json!({"selected":candidate,"scanned":selected.scanned}))?;
+    let hash = crate::asset::sha256_bytes(&payload);
+    tx.execute(
+        "INSERT OR IGNORE INTO provider_snapshots
+         (id,provider,request_key,retrieved_at,data_license,content_sha256,payload,complete)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,1)",
+        params![
+            uuid::Uuid::new_v4().to_string(),
+            provider,
+            reference,
+            crate::format_timestamp(Timestamp::now()),
+            provider_license(provider),
+            hash,
+            payload
+        ],
+    )?;
+    Ok(ClaimSource {
+        provider: provider.clone(),
+        reference: format!("{reference}#{hash}"),
+        year: candidate.year.is_some(),
+    })
+}
+
+fn insert_import_claim(
     transaction: &Transaction<'_>,
     entity_type: &str,
     entity_id: &str,
     field: &str,
     value: &str,
+    evidence: Option<&ClaimSource>,
 ) -> Result<()> {
     let claim_id = uuid::Uuid::new_v4().to_string();
     let now = crate::format_timestamp(Timestamp::now());
@@ -3611,9 +3909,12 @@ fn insert_local_claim(
     transaction.execute(
         "INSERT INTO metadata_claims
          (id, entity_type, entity_id, field, value_state, value_json,
-          source_kind, retrieved_at, confidence, data_license, locked)
-         VALUES (?1, ?2, ?3, ?4, 'known', ?5, 'local-tags', ?6, 0.5, 'user-owned', 0)",
-        params![claim_id, entity_type, entity_id, field, value_json, now],
+          source_kind, retrieved_at, confidence, data_license, locked,source_provider,source_reference)
+         VALUES (?1, ?2, ?3, ?4, 'known', ?5, ?7, ?6, 0.5, ?8, 0,?9,?10)",
+        params![claim_id, entity_type, entity_id, field, value_json, now,
+            if evidence.is_some() {"provider"}else{"local-tags"},
+            evidence.map_or("user-owned",|e|provider_license(&e.provider)),
+            evidence.map(|e|&e.provider),evidence.map(|e|&e.reference)],
     )?;
     transaction.execute(
         "INSERT OR IGNORE INTO canonical_values
@@ -3686,23 +3987,27 @@ fn prepare_import_assets(album: Option<&Album>, items: &[Item]) -> Result<Vec<Pr
     Ok(assets)
 }
 
+fn unverified_asset(path: &Path, role: &'static str) -> PreparedAsset {
+    PreparedAsset {
+        id: uuid::Uuid::new_v4().to_string(),
+        path: path.to_path_buf(),
+        role,
+        verification_state: "unverified",
+        byte_size: None,
+        blake3: None,
+        sha256: None,
+        mtime: None,
+        entry_identity: None,
+        media_json: None,
+        audio_essence_hash: None,
+    }
+}
+
 fn prepare_asset(path: &Path, role: &'static str) -> Result<PreparedAsset> {
     let before = match std::fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(PreparedAsset {
-                id: uuid::Uuid::new_v4().to_string(),
-                path: path.to_path_buf(),
-                role,
-                verification_state: "unverified",
-                byte_size: None,
-                blake3: None,
-                sha256: None,
-                mtime: None,
-                entry_identity: None,
-                media_json: None,
-                audio_essence_hash: None,
-            });
+            return Ok(unverified_asset(path, role));
         }
         Err(error) => return Err(error.into()),
     };
@@ -3821,7 +4126,7 @@ fn insert_asset(
           verification_state, byte_size, blake3, sha256, audio_essence_hash,
           mtime, entry_identity, media_json,
           first_seen_at, last_verified_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?14)",
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6='verified', ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?14)",
         params![
             asset.id,
             root_id,
@@ -3942,33 +4247,19 @@ fn store_artwork_metadata(
 fn update_asset(
     transaction: &Transaction<'_>,
     asset_id: &str,
-    root_id: &str,
-    root: Option<&Path>,
     asset: &PreparedAsset,
 ) -> Result<()> {
     let absolute_path = path_to_storage(&asset.path)?;
-    let relative = match root {
-        Some(root) => asset.path.strip_prefix(root).map_err(|_error| {
-            Error::Import(format!(
-                "asset is outside its configured library root: {}",
-                asset.path.display()
-            ))
-        })?,
-        None => asset.path.as_path(),
-    };
-    let relative = path_to_storage(relative)?;
     let now = crate::format_timestamp(Timestamp::now());
     let changed = transaction.execute(
         "UPDATE assets
-         SET root_id = ?1, relative_path = ?2, absolute_path = ?3, role = ?4,
-             managed = 1, verification_state = ?5, byte_size = ?6,
-             blake3 = ?7, sha256 = ?8, audio_essence_hash = ?9,
-             mtime = ?10, entry_identity = ?11, media_json = ?12,
-             projection_state = 'current', last_verified_at = ?13
-         WHERE id = ?14",
+         SET role = ?2,
+             managed = 1, verification_state = ?3, byte_size = ?4,
+             blake3 = ?5, sha256 = ?6, audio_essence_hash = ?7,
+             mtime = ?8, entry_identity = ?9, media_json = ?10,
+             projection_state = 'current', last_verified_at = ?11
+         WHERE absolute_path = ?1 AND id = ?12",
         params![
-            root_id,
-            relative,
             absolute_path,
             asset.role,
             asset.verification_state,
@@ -4142,7 +4433,7 @@ fn recover_operation(operation: &PendingOperation) -> Result<()> {
     for (ordinal, file) in operation.files.iter().enumerate() {
         match (operation.kind, committed) {
             (OperationKind::TagWrite, false) if file.role == "tag-rewrite" => {
-                rollback_regular_import(file)?;
+                rollback_rewrite(operation, file, "tag-original")?;
             }
             (OperationKind::TagWrite, false) if file.role == "tag-original" => {
                 restore_quarantined(file)?;
@@ -4157,7 +4448,7 @@ fn recover_operation(operation: &PendingOperation) -> Result<()> {
                 }
             }
             (OperationKind::ArtworkWrite, false) if file.role == "artwork-rewrite" => {
-                rollback_regular_import(file)?;
+                rollback_rewrite(operation, file, "artwork-original")?;
             }
             (OperationKind::ArtworkWrite, false) if file.role == "artwork-original" => {
                 restore_quarantined(file)?;
@@ -4402,7 +4693,7 @@ fn cleanup_owned_path_with(
     root.remove_file(acquired)
 }
 
-fn journal_entry_exists(path: &Path) -> Result<bool> {
+pub(crate) fn journal_entry_exists(path: &Path) -> Result<bool> {
     match std::fs::symlink_metadata(path) {
         Ok(_) => Ok(true),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
@@ -4512,6 +4803,46 @@ fn rollback_entry(path: &Path, file: &JournalFile) -> Result<Option<PathBuf>> {
     } else {
         Ok(journal_entry_exists(path)?.then(|| path.to_path_buf()))
     }
+}
+
+// Check the captured original before discarding a completed rewrite. A concurrent
+// editor can change the original between the first read and the no-clobber rename.
+fn rollback_rewrite(operation: &PendingOperation, file: &JournalFile, role: &str) -> Result<()> {
+    if let Some(original) = operation
+        .files
+        .iter()
+        .find(|entry| entry.role == role && entry.source == file.destination)
+    {
+        let retained = journal_entry_exists(&original.staged)?;
+        let staged = rollback_entry(&file.staged, file)?;
+        if !retained && staged.is_none() && file.content_hash.is_some() {
+            // A reviewer can move the conflicting rewrite aside. Never remove the
+            // remaining file when no original is available for restoration.
+            let metadata = std::fs::symlink_metadata(&original.source)?;
+            if file.owned_identity.as_deref() == Some(file_identity(&metadata).as_str())
+                || journal_entry_exists(&owned_cleanup_path(&file.destination, file)?)?
+            {
+                return Err(Error::Recovery(
+                    "The original is missing. Preserve the rewrite for review.".into(),
+                ));
+            }
+            return Ok(());
+        }
+        if retained || (file.content_hash.is_some() && staged.is_some()) {
+            let path = if retained {
+                &original.staged
+            } else {
+                &original.source
+            };
+            verify_owned(path, original).map_err(|error| {
+                Error::Recovery(format!(
+                    "The original changed at {}. Preserve both versions and review {} before recovery. {error}",
+                    path.display(), file.staged.display()
+                ))
+            })?;
+        }
+    }
+    rollback_regular_import(file)
 }
 
 fn rollback_regular_import(file: &JournalFile) -> Result<()> {

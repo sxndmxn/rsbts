@@ -41,7 +41,10 @@ jobs:
       - name: Check out reviewed source
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
       - name: Install release target
-        run: rustup target add ${{ matrix.target }}
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal --target ${{ matrix.target }}
+          rustup default 1.100.1
+          rustc --version --verbose
       - name: Reproduce release validation
         run: |
           cargo test --locked --all-targets
@@ -94,7 +97,10 @@ jobs:
           mv rsbts.cdx.json dist/rsbts.cdx.json
       - name: Generate release checksums
         working-directory: dist
-        run: sha256sum rsbts-* rsbts.cdx.json > SHA256SUMS
+        run: |
+          sha256sum rsbts-* rsbts.cdx.json > SHA256SUMS
+          sha256sum --check SHA256SUMS
+          test "$(wc -l < SHA256SUMS)" -eq 5
       - name: Attest build provenance
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:

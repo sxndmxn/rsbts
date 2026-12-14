@@ -135,6 +135,29 @@ impl Query {
             .any(|term| matches!(term, QueryTerm::Keyword(_) | QueryTerm::Field { .. }))
     }
 
+    /// Reject empty selectors before a command can open the catalog for writing.
+    pub fn validate_mutation(&self) -> Result<()> {
+        for term in &self.terms {
+            if let QueryTerm::Field { operation, .. } = term {
+                let empty = match operation {
+                    FieldOperation::Range { start, end } => start.is_none() && end.is_none(),
+                    FieldOperation::Exact(text)
+                    | FieldOperation::ExactIgnoreCase(text)
+                    | FieldOperation::Glob(text)
+                    | FieldOperation::Regex(text)
+                    | FieldOperation::Substring(text) => text.trim().is_empty(),
+                    FieldOperation::RelativeDate(_) => false,
+                };
+                if empty {
+                    return Err(Error::Query(
+                        "Supply a nonempty value or at least one range bound.".into(),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn compile(&self) -> CompiledQuery {
         self.compile_for(false)
     }
@@ -687,7 +710,7 @@ fn compile_expression(
         }
         FieldOperation::ExactIgnoreCase(value) => {
             parameters.push(Value::Text(value.clone()));
-            format!("{column} = ? COLLATE NOCASE")
+            format!("unicode_fold(CAST({column} AS TEXT)) = unicode_fold(CAST(? AS TEXT))")
         }
         FieldOperation::Glob(pattern) => {
             parameters.push(Value::Text(pattern.clone()));

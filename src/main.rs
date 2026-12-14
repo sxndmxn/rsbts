@@ -127,6 +127,9 @@ enum Commands {
 
     /// Calculate and store persistent fixity for selected catalog items
     Verify {
+        /// Claim selected legacy files after you confirm ownership
+        #[arg(long)]
+        adopt: bool,
         /// Query to filter items; omit to verify the complete catalog
         query: Vec<String>,
     },
@@ -399,6 +402,14 @@ enum FixityCommand {
 #[tokio::main]
 async fn main() -> ExitCode {
     let arguments = Cli::parse();
+    let read_only = matches!(
+        &arguments.command,
+        Commands::List { .. }
+            | Commands::Stats { .. }
+            | Commands::Integrity
+            | Commands::Fields
+            | Commands::Config { .. }
+    );
     let stdout = io::stdout();
     let stderr = io::stderr();
     let mut stdout = io::BufWriter::new(stdout.lock());
@@ -424,7 +435,7 @@ async fn main() -> ExitCode {
     match result {
         Ok(cli::Outcome::Success) => ExitCode::SUCCESS,
         Ok(cli::Outcome::Partial) => ExitCode::from(2),
-        Err(error) if error.is_stdout_broken_pipe() => ExitCode::SUCCESS,
+        Err(error) if read_only && error.is_stdout_broken_pipe() => ExitCode::SUCCESS,
         Err(error) => {
             let _ = writeln!(stderr, "rsbts: {}", cli::terminal_safe(error));
             let _ = stderr.flush();

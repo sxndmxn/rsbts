@@ -93,6 +93,8 @@ pub struct MatchingEvaluationReport {
     false_accept_rate: f64,
     false_accept_rate_upper_95: f64,
     independent_case_ids: bool,
+    dataset_revision: String,
+    matcher_revision: String,
 }
 
 impl<'de> Deserialize<'de> for MatchingEvaluationReport {
@@ -111,6 +113,8 @@ impl<'de> Deserialize<'de> for MatchingEvaluationReport {
             false_accept_rate: f64,
             false_accept_rate_upper_95: f64,
             independent_case_ids: bool,
+            dataset_revision: String,
+            matcher_revision: String,
         }
 
         let value = Wire::deserialize(deserializer)?;
@@ -124,6 +128,8 @@ impl<'de> Deserialize<'de> for MatchingEvaluationReport {
             false_accept_rate: value.false_accept_rate,
             false_accept_rate_upper_95: value.false_accept_rate_upper_95,
             independent_case_ids: value.independent_case_ids,
+            dataset_revision: value.dataset_revision,
+            matcher_revision: value.matcher_revision,
         };
         report.validate().map_err(serde::de::Error::custom)?;
         Ok(report)
@@ -242,7 +248,9 @@ impl<'de> Deserialize<'de> for AutoacceptAttestation {
 impl AutoacceptAttestation {
     pub fn from_report(report: MatchingEvaluationReport) -> Result<Self> {
         let largest_fraction = report.largest_stratum as f64 / report.case_count.max(1) as f64;
-        if report.case_count < MIN_HARD_NEGATIVE_CASES
+        if report.matcher_revision != blake3::hash(include_bytes!("import.rs")).to_hex().as_str()
+            || blake3::Hash::from_hex(&report.dataset_revision).is_err()
+            || report.case_count < MIN_HARD_NEGATIVE_CASES
             || report.false_accept_count != 0
             || !report.independent_case_ids
             || report.release_group_strata < MIN_RELEASE_GROUP_STRATA
@@ -273,6 +281,8 @@ pub fn evaluate_hard_negatives(
     cases: impl IntoIterator<Item = HardNegativeCase>,
 ) -> MatchingEvaluationReport {
     let mut ids = HashSet::new();
+    let mut pairs = HashSet::new();
+    let mut dataset = blake3::Hasher::new();
     let mut strata = HashMap::<String, u64>::new();
     let mut case_count = 0_u64;
     let mut accepted_count = 0_u64;
@@ -280,7 +290,18 @@ pub fn evaluate_hard_negatives(
     let mut independent = true;
     for case in cases {
         case_count = case_count.saturating_add(1);
-        if !ids.insert(case.case_id) {
+        for field in [
+            &case.case_id,
+            &case.release_group_id,
+            &case.expected_edition_id,
+            &case.competing_edition_id,
+        ] {
+            dataset.update(&(field.len() as u64).to_le_bytes());
+            dataset.update(field.as_bytes());
+        }
+        let mut pair = [case.expected_edition_id, case.competing_edition_id];
+        pair.sort();
+        if !pairs.insert(pair) || !ids.insert(case.case_id) {
             independent = false;
         }
         *strata.entry(case.release_group_id).or_default() += 1;
@@ -303,6 +324,10 @@ pub fn evaluate_hard_negatives(
         false_accept_rate: false_rate,
         false_accept_rate_upper_95: upper,
         independent_case_ids: independent,
+        dataset_revision: dataset.finalize().to_hex().to_string(),
+        matcher_revision: blake3::hash(include_bytes!("import.rs"))
+            .to_hex()
+            .to_string(),
     }
 }
 
@@ -366,6 +391,19 @@ mod tests {
         let report = evaluate_hard_negatives(cases);
         assert_eq!(report.false_accept_count(), 0);
         assert!(AutoacceptAttestation::from_report(report).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn audit_repeated_pair_cannot_gain_independence_from_a_name() -> Result<()> {
+        let mut cases = balanced_cases()?;
+        cases[300]
+            .expected_edition_id
+            .clone_from(&"expected-0".to_owned());
+        cases[300]
+            .competing_edition_id
+            .clone_from(&"competing-0".to_owned());
+        assert!(AutoacceptAttestation::from_report(evaluate_hard_negatives(cases)).is_err());
         Ok(())
     }
 }

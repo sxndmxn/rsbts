@@ -6,7 +6,7 @@ license = "MIT"
 edition = "2021"
 
 [dependencies]
-rsbts = { path = "..", version = "0.5" }
+rsbts = { path = "..", version = "0.6" }
 rusqlite = { version = "0.44", features = ["bundled"] }
 serde_json = "1"
 tempfile = "3"

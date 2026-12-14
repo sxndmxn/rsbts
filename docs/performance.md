@@ -16,18 +16,17 @@ this command on every change.
 
 ## Dataset and measurements
 
-The generator creates a schema-v10 catalog containing:
+The generator creates a schema version 11 catalog with 1,000,000 tracks and 10,000 albums.
+Each album has 100 tracks, a cover, and a related original picture.
+Each track has one managed audio asset. The catalog has 10,000 artist labels.
+The generator fills the indexed fields and the full-text search index.
+It uses the production ownership, journal, statistics, and projection tables.
+All media paths point inside a disposable directory. The benchmark creates no media files.
+Quick audit must report exactly 2,020,000 missing files across the track and asset records.
 
-- 1,000,000 tracks in 10,000 albums, with 100 tracks per album;
-- 10,000 distinct artist labels;
-- realistic indexed title, artist, album, path, position, duration, size, and
-  FTS values;
-- all current catalog, ownership, journal, and projection tables and triggers;
-- no materialized media payloads, because these timings measure catalog
-  operations rather than fixity I/O.
-
-Each timing is measured 30 times in one release-mode process. Durations are
-sorted and p95 is the nearest-rank 95th percentile. Dataset construction,
+The benchmark measures the build, ownership inserts, and complete quick audit once per run.
+It measures open, browse, and statistics 30 times per release build. The benchmark sorts the durations.
+The p95 value is the nearest-rank 95th percentile. Dataset construction,
 schema migration, and `ANALYZE` are excluded. Measurements run with a warm
 operating-system page cache; this is explicit because normal interactive use is
 the target workload. Open creates a new read-only SQLite connection for every
@@ -35,6 +34,26 @@ sample. Browse uses the public 100-row keyset API. Statistics use the exact
 transactionally maintained aggregate. The dry run occurs in a fresh child
 process, performs the real empty removal selection and validation path against
 the current schema, and reads Linux `VmRSS`.
+
+## Audit measurements on 13 December 2026
+
+Two Linux runs with Rust 1.92.0 passed every threshold.
+The complete quick audit took 4.36 and 5.29 seconds.
+The second run measured 3.86 ms for open, 0.98 ms for browse, and 0.15 ms for statistics at p95.
+The removal preview used 8.60 MiB of resident memory.
+
+A separate comparison used 10,000 tracks and 100 albums.
+The comparison build dropped the three reverse ownership indexes before inserting assets.
+Both builds ran the full quick audit. Both reported exactly 20,200 missing files.
+
+| Ownership indexes | Ownership insert time | Quick audit time |
+|---|---:|---:|
+| Absent | 43.8 ms | 2262.0 ms |
+| Present | 54.7 ms | 52.6 ms |
+
+These single samples include machine load and file system effects.
+A separate release test compared 100,000 parsed rows from JSON and JSON Lines.
+All rows matched in order. Each child process used approximately 25 MiB of peak resident memory.
 
 ## Reference environment and result
 

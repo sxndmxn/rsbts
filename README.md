@@ -108,6 +108,8 @@ The library requires a checked evaluation attestation for any future unattended 
 An attestation records zero false accepts across at least 30,000 independent cases from balanced release groups.
 Each case compares different editions within one release group.
 JSON loading checks constructor rules, report consistency, policy version, and acceptance rules.
+Reports include digests of the data and matcher source.
+Repeated edition pairs count as duplicate evidence even when their names or order differ.
 Callers must verify the underlying evaluation data.
 Acoustic fingerprints produce recording candidates only.
 
@@ -130,7 +132,9 @@ Exact-release confidence compares source label, catalog number, country, and med
 with candidate facts. Candidate metadata availability alone earns no credit.
 Label and catalog checks include repeated native values.
 Missing candidate facts remain unknown.
-Conflicting identifiers or edition facts require review, even with a shared release ID.
+A conflicting recording or release-track identifier blocks the match at every score.
+Selecting a recording does not select an edition.
+The catalog keeps scanned values separate from provider values and records their source and rights.
 Unattended acceptance requires a valid candidate, a finite score from 0 to 1,
 consistent result counts, and no provider errors.
 Release-ID checks include extended metadata and supported legacy aliases.
@@ -153,6 +157,11 @@ MusicBrainz is enabled by default. Discogs is an optional built-in provider:
 add `discogs` to `providers.enabled` and supply `RSBTS_DISCOGS_TOKEN`. Direct,
 provider-qualified IDs route only to their owning provider. Partial provider
 results are disclosed and cannot satisfy unattended acceptance gates.
+
+A search shares one 60-second deadline across providers, detail requests, and retries.
+The search limit bounds unique identifiers before detail requests. Truncated release results require review.
+Both providers accept request intervals from 1 to 60 seconds.
+A longer retry delay stops the request. Artwork uses the selected provider and exact release.
 
 Only requests to `https://api.discogs.com` use the Discogs token.
 The authenticated client rejects redirects.
@@ -213,6 +222,7 @@ This applies to listing, statistics, updates, verification, modification, writin
 
 Bare keywords use literal substring matching across title, artist, album, album artist, and genre.
 Use `=value` for exact matching and `=~value` for exact matching that ignores case.
+The latter comparison and portable file names use the same Unicode normalization and case comparison.
 Use `:pattern` for regular expression matching across those fields.
 Album queries use album fields and can filter member tracks by fields such as `title`.
 
@@ -277,7 +287,7 @@ for command-line syntax errors.
 - One OS-backed collection lease excludes concurrent mutation and recovery.
 - Every managed file has a path-independent asset UUID, BLAKE3 operational
   digest, SHA-256 archival digest, byte size, filesystem identity, and explicit
-  verification state. Legacy rows are unverified until `verify` proves them.
+  verification state. Legacy rows stay unverified until explicit adoption.
 - Preview, durable approval, and execution are separate. Execution revalidates
   source identity and destination state at the filesystem boundary.
 - Linux mutations use directory-handle-anchored, symlink-rejecting I/O and
@@ -413,7 +423,19 @@ Both GNU mode flags use raw bytes without text conversion.
 escapes. Exports preserve spaces, percent signs, line breaks, and Unix
 backslashes in filenames. Empty roots can export empty manifests and bags.
 
+Restore checks the tag manifest and compares the complete payload inventory with the manifest.
+Each payload must appear exactly once.
+A new deep verification plan records the catalog revision.
+Changes to managed assets invalidate unfinished checks. Create a new plan after an upgrade.
+New WAV and AIFF audio checksums include the format information and sample data length.
+Existing checksums keep their original meaning.
+
 ## Projections and media
+
+`tag-project` changes only the requested credits and titles.
+Ambiguous repeated titles and ambiguous MP4 artwork block destructive changes.
+Schema version 11 adds verification history and ownership indexes.
+Back up the catalog before the first writable open.
 
 Tag, path, embedded-artwork, and external-artwork changes are reviewable,
 journaled projections. Tag writing uses sibling output, durability sync,
@@ -499,3 +521,38 @@ normative requirements above.
 ## License
 
 MIT
+
+## File ownership and review
+
+Beets migration records paths without claiming the files. Review each path and confirm ownership before adoption.
+Run `rsbts verify --adopt id:1` to adopt a selected audio file.
+The file must contain decodable audio. Ordinary `verify` preserves the saved root.
+All registered parent directories must permit changes. The library method `adopt_album_artwork` checks a specific picture before adoption.
+
+Destructive operations require a locked database on disk.
+Import checks source identity and content during scanning and again before publication.
+The link policy includes the starting path. Use `move` for files that the catalog already manages.
+A reserved asset path blocks a new import.
+
+On Unix, staged copies start with owner access only. Published copies retain at most the owner's read and write permissions.
+Linux and Android copies preserve `user.*` attributes.
+The operation stops if required attributes cannot transfer. The source stays in place.
+
+If an editor changes a file during tag publication, the command stops.
+The journal identifies the conflict. Recovery preserves the edited file and the staged rewrite.
+Compare both versions. Move the staged rewrite outside the library for review.
+Run recovery again after you confirm that the edited file remains at its original path.
+
+## Command safety
+
+A mutation requires a nonempty filter value or a range with at least one bound.
+Import checks all proposed destinations before it asks for final approval.
+Removal lists each file, including album artwork. A file access error stops the selection.
+A closed output pipe during a mutation returns a failure. Earlier completed albums remain committed.
+An update preview flags changes outside the displayed fields.
+`write` lists each field change, including deletions.
+Tag previews can read verified files on macOS and Windows. Actual writes still require safe filesystem support.
+JSON listings stream one row at a time. A successful listing contains one complete array.
+Discard incomplete output when the process fails.
+Previews refuse databases in write-ahead logging (WAL) mode to prevent changes to companion files.
+Use a consistent backup in DELETE journal mode for these previews.

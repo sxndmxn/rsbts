@@ -334,6 +334,7 @@ impl Library {
         &mut self,
         plan: &PathProjectionPlan,
     ) -> Result<PathProjectionReceipt> {
+        self.require_persistent()?;
         self.require_path_projection_review(plan)?
             .require_approved()?;
         self.require_path_projection_root(plan)?;
@@ -640,7 +641,7 @@ mod tests {
         std::fs::write(&path, b"path projection bytes")?;
         let digests = digest_reader(std::fs::File::open(&path)?)?;
         let metadata = std::fs::metadata(&path)?;
-        let library = Library::open_in_memory()?;
+        let library = Library::open(&path.with_extension("test.db"))?;
         let root_id = RootId::new();
         let capabilities = RootCapabilities::detect(root)?;
         let now = crate::format_timestamp(Timestamp::now());

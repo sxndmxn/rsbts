@@ -301,6 +301,7 @@ impl Library {
             let entity = resolve_release(record.id)?;
             let request_key = format!("cc0-dump-release:{}", record.id);
             // Keep the original snapshot unbound if a later import resolves the release.
+            let transaction = self.conn.unchecked_transaction()?;
             let unbound = self.conn.query_row(
                 "SELECT EXISTS(SELECT 1 FROM provider_snapshots
                  WHERE provider = 'discogs' AND request_key = ?1 AND entity_type IS NULL
@@ -308,7 +309,7 @@ impl Library {
                 rusqlite::params![request_key, line.as_bytes()],
                 |row| row.get::<_, bool>(0),
             )?;
-            self.store_provider_snapshot(
+            let snapshot = self.store_provider_snapshot(
                 "discogs",
                 &request_key,
                 entity
@@ -320,9 +321,11 @@ impl Library {
                 true,
             )?;
             let Some(entity) = entity else {
+                transaction.commit()?;
                 report.unresolved = report.unresolved.saturating_add(1);
                 continue;
             };
+            let reference = format!("snapshot:{}", snapshot.id().as_str());
             for (field, value) in [
                 ("discogs.formats", serde_json::to_value(&record.formats)?),
                 ("discogs.labels", serde_json::to_value(&record.labels)?),
@@ -335,6 +338,7 @@ impl Library {
                 ("discogs.styles", serde_json::to_value(&record.styles)?),
                 ("discogs.extra", serde_json::to_value(&record.extra)?),
             ] {
+                if self.conn.query_row("SELECT EXISTS(SELECT 1 FROM metadata_claims WHERE source_kind='provider-dump' AND source_provider='discogs' AND entity_type='release' AND entity_id=?1 AND field=?2 AND source_reference=?3)",rusqlite::params![entity.as_str(),field,reference],|row|row.get::<_,bool>(0))? {continue;}
                 self.append_metadata_claim(&MetadataClaim::new(
                     EntityKind::Release,
                     entity.clone(),
@@ -342,12 +346,13 @@ impl Library {
                     ValueState::Known(value),
                     "provider-dump",
                     Some("discogs".into()),
-                    Some(format!("release:{}", record.id)),
+                    Some(reference.clone()),
                     Confidence::new(1.0)?,
                     DataLicense::Cc0,
                     false,
                 )?)?;
             }
+            transaction.commit()?;
             report.resolved = report.resolved.saturating_add(1);
         }
         Ok(report)

@@ -85,65 +85,96 @@ impl MetadataProvider for ProviderSet {
     }
 
     async fn search_releases(&self, query: &ReleaseQuery, limit: u32) -> Result<SearchPage> {
-        let mut values = Vec::new();
-        let mut errors = Vec::new();
-        let mut requested = 0_usize;
-        let mut resolved = 0_usize;
-        let mut complete = true;
-        for entry in &self.providers {
-            match entry
-                .provider
-                .search_releases(query, limit.min(entry.search_limit))
-                .await
-            {
-                Ok(mut page) => {
-                    requested = requested.saturating_add(page.requested);
-                    resolved = resolved.saturating_add(page.resolved);
-                    complete &= page.is_complete();
-                    errors.extend(
-                        page.errors
-                            .drain(..)
-                            .map(|error| format!("{}: {}", entry.provider.name(), error.detail)),
-                    );
-                    values.append(&mut page.candidates);
-                }
-                Err(error) => {
+        crate::provider::bounded_search(limit, async {
+            let mut values = Vec::new();
+            let mut errors = Vec::new();
+            let mut requested = 0_usize;
+            let mut resolved = 0_usize;
+            let mut complete = true;
+            let mut remaining = limit;
+            for (index, entry) in self.providers.iter().enumerate() {
+                if remaining == 0 {
                     complete = false;
-                    errors.push(format!("{}: {error}", entry.provider.name()));
+                    break;
+                }
+                let budget = remaining
+                    .div_ceil(u32::try_from(self.providers.len() - index).unwrap_or(u32::MAX))
+                    .min(entry.search_limit);
+                match entry.provider.search_releases(query, budget).await {
+                    Ok(mut page) => {
+                        requested = requested.saturating_add(page.requested);
+                        resolved = resolved.saturating_add(page.resolved);
+                        let (candidates, truncated) =
+                            crate::provider::bounded_unique(page.candidates, budget, |c| {
+                                c.external_id.clone()
+                            });
+                        page.candidates = candidates;
+                        remaining = remaining.saturating_sub(
+                            u32::try_from(page.requested.max(page.candidates.len()))
+                                .unwrap_or(budget)
+                                .min(budget),
+                        );
+                        complete &= page.is_complete() && !truncated;
+
+                        errors.extend(
+                            page.errors.drain(..).map(|error| {
+                                format!("{}: {}", entry.provider.name(), error.detail)
+                            }),
+                        );
+                        values.append(&mut page.candidates);
+                    }
+                    Err(error) => {
+                        complete = false;
+                        remaining -= budget;
+                        errors.push(format!("{}: {error}", entry.provider.name()));
+                    }
                 }
             }
-        }
-        let candidates = self.finish(values, errors.clone(), "release search")?;
-        Ok(SearchPage {
-            candidates,
-            requested,
-            resolved,
-            complete: complete && errors.is_empty(),
-            errors: errors
-                .into_iter()
-                .map(|detail| crate::provider::ProviderFailure {
-                    external_id: None,
-                    detail,
-                    retriable: true,
-                })
-                .collect(),
+            let candidates = self.finish(values, errors.clone(), "release search")?;
+            Ok(SearchPage {
+                candidates,
+                requested,
+                resolved,
+                complete: complete && errors.is_empty(),
+                errors: errors
+                    .into_iter()
+                    .map(|detail| crate::provider::ProviderFailure {
+                        external_id: None,
+                        detail,
+                        retriable: true,
+                    })
+                    .collect(),
+            })
         })
+        .await
     }
 
     async fn search_tracks(&self, query: &TrackQuery, limit: u32) -> Result<Vec<TrackCandidate>> {
-        let mut values = Vec::new();
-        let mut errors = Vec::new();
-        for entry in &self.providers {
-            match entry
-                .provider
-                .search_tracks(query, limit.min(entry.search_limit))
-                .await
-            {
-                Ok(mut candidates) => values.append(&mut candidates),
-                Err(error) => errors.push(format!("{}: {error}", entry.provider.name())),
+        crate::provider::bounded_search(limit, async {
+            let mut values = Vec::new();
+            let mut errors = Vec::new();
+            let mut remaining = limit;
+            for (index, entry) in self.providers.iter().enumerate() {
+                if remaining == 0 {
+                    break;
+                }
+                let budget = remaining
+                    .div_ceil(u32::try_from(self.providers.len() - index).unwrap_or(u32::MAX))
+                    .min(entry.search_limit);
+                remaining -= budget;
+                match entry.provider.search_tracks(query, budget).await {
+                    Ok(candidates) => values.extend(
+                        crate::provider::bounded_unique(candidates, budget, |c| {
+                            c.external_id.clone()
+                        })
+                        .0,
+                    ),
+                    Err(error) => errors.push(format!("{}: {error}", entry.provider.name())),
+                }
             }
-        }
-        self.finish(values, errors, "track search")
+            self.finish(values, errors, "track search")
+        })
+        .await
     }
 
     async fn lookup_release(&self, id: &ProviderEntityId) -> Result<ReleaseCandidate> {
@@ -172,6 +203,19 @@ impl MetadataProvider for ProviderSet {
         Err(Error::Provider(
             "aggregate cover-art lookup requires a provider-qualified candidate".into(),
         ))
+    }
+
+    async fn fetch_artwork_for(
+        &self,
+        provider_name: &str,
+        release_id: &str,
+    ) -> Result<Vec<crate::provider::ArtworkCandidate>> {
+        let entry = self
+            .providers
+            .iter()
+            .find(|entry| entry.provider.name() == provider_name)
+            .ok_or_else(|| Error::Provider(format!("Provider is not enabled: {provider_name}")))?;
+        entry.provider.fetch_artwork(release_id).await
     }
 
     async fn fetch_cover_art_for(
@@ -238,6 +282,20 @@ mod tests {
             Ok(release(self.name, id.value()))
         }
 
+        async fn fetch_artwork(
+            &self,
+            release_id: &str,
+        ) -> Result<Vec<crate::provider::ArtworkCandidate>> {
+            Ok(vec![crate::provider::ArtworkCandidate::new(
+                vec![1],
+                crate::artwork::ArtworkRole::Front,
+                self.name,
+                Some(release_id.to_owned()),
+                true,
+                Some("test rights".into()),
+            )?])
+        }
+
         async fn fetch_cover_art(&self, _release_id: &str) -> Result<Option<Vec<u8>>> {
             Ok(None)
         }
@@ -267,6 +325,53 @@ mod tests {
                 .collect(),
             warnings: Mutex::new(Vec::new()),
         }
+    }
+
+    #[tokio::test]
+    async fn audit_provider_artwork_uses_exact_source() -> Result<()> {
+        let set = provider_set(
+            ["musicbrainz", "discogs"]
+                .map(|name| MockProvider {
+                    name,
+                    page: SearchPage::complete(Vec::new()),
+                })
+                .into(),
+        );
+        for provider in ["musicbrainz", "discogs"] {
+            let images = set.fetch_artwork_for(provider, "42").await?;
+            assert_eq!(images.len(), 1);
+            assert_eq!(images[0].source_reference(), provider);
+            assert_eq!(images[0].provider_release_id(), Some("42"));
+            assert_eq!(images[0].rights(), Some("test rights"));
+        }
+        assert!(set.fetch_artwork_for("missing", "42").await.is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn audit_provider_search_limits_duplicates_and_excess() -> Result<()> {
+        let set = provider_set(vec![MockProvider {
+            name: "discogs",
+            page: SearchPage::complete(
+                ["1", "1", "2", "3"].map(|id| release("discogs", id)).into(),
+            ),
+        }]);
+        let query = ReleaseQuery {
+            artist: "Artist".into(),
+            album: "Album".into(),
+            track_count: 1,
+        };
+        let page = set.search_releases(&query, 2).await?;
+        assert_eq!(
+            page.candidates
+                .iter()
+                .map(|c| c.external_id.as_str())
+                .collect::<Vec<_>>(),
+            ["1", "2"]
+        );
+        assert!(!page.is_complete());
+        assert!(set.search_releases(&query, 0).await.is_err());
+        Ok(())
     }
 
     #[tokio::test]

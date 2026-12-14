@@ -252,10 +252,19 @@ impl Library {
         self.require_path_root_mutation(Path::new(&path))
     }
 
-    /// Check the nearest registered root for a file or directory.
+    /// Check all registered ancestors for a file or directory.
     pub(crate) fn require_path_root_mutation(&self, path: &Path) -> Result<()> {
-        if let Some(root) = self.registered_root_for_path(path)? {
-            return root.require_safe_mutation();
+        root_path_text(path)?;
+        let mut statement = self
+            .conn
+            .prepare_cached("SELECT id, path FROM library_roots WHERE state != 'legacy'")?;
+        let mut rows = statement.query([])?;
+        while let Some(row) = rows.next()? {
+            let stored = PathBuf::from(row.get::<_, String>(1)?);
+            crate::fsops::validate_absolute_root_path(&stored)?;
+            if path.starts_with(stored) {
+                self.require_root_mutation(&row.get::<_, String>(0)?)?;
+            }
         }
         Ok(())
     }

@@ -6,6 +6,18 @@ breaks.
 
 ## [Unreleased]
 
+### Changes for 0.6
+
+Import approvals protect the action, source evidence, and destination directories.
+Tag plans check the catalog and asset identity. Legacy file adoption requires an explicit decision.
+See [the migration guide](docs/api-compatibility.md).
+
+Schema version 11 records the asset revision and verified paths.
+Backup restoration now checks the full inventory. Album matching keeps separate editions and provider evidence.
+Provider requests share a deadline. Artwork follows the selected release.
+JSON listings stream rows. The three lockfiles update Rustls and WebPKI.
+See [the audit results](docs/audit-remediation.md).
+
 ### File safety and validation
 
 - Recovery preserves files when the journal contains an unknown state.

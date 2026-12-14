@@ -24,7 +24,6 @@ const MAX_METADATA_BYTES_U64: u64 = MAX_METADATA_BYTES as u64;
 const MAX_COVER_ART_BYTES: usize = 20 * 1024 * 1024;
 const MAX_COVER_ART_TOTAL_BYTES: usize = 64 * 1024 * 1024;
 const MAX_COVER_ART_IMAGES: usize = 32;
-const MAX_RETRY_AFTER_SECONDS: u64 = 60;
 
 fn archive_host(host: &str) -> bool {
     matches!(host, "coverartarchive.org" | "archive.org") || host.ends_with(".archive.org")
@@ -39,6 +38,7 @@ pub struct MusicBrainzProvider {
 
 #[derive(Debug, Clone, Deserialize)]
 struct ReleaseSearchResult {
+    count: Option<usize>,
     releases: Vec<Release>,
 }
 
@@ -55,14 +55,7 @@ struct RecordingSearchEntry {
     #[serde(rename = "artist-credit", default)]
     artist_credit: Vec<ArtistCredit>,
     #[serde(default)]
-    releases: Vec<RecordingRelease>,
-    #[serde(default)]
     score: u32,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-struct RecordingRelease {
-    id: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -209,33 +202,38 @@ impl MusicBrainzProvider {
         })
     }
 
-    async fn reserve_request_slot(&self) {
+    async fn reserve_request_slot(&self) -> Result<()> {
         let scheduled = {
             let mut next = self.next_request.lock().await;
             let now = Instant::now();
             let scheduled = (*next).max(now);
-            *next = scheduled + self.request_interval;
+            *next = scheduled
+                .checked_add(self.request_interval)
+                .ok_or_else(|| {
+                    Error::Config("The provider interval exceeds the clock range.".into())
+                })?;
             scheduled
         };
         tokio::time::sleep_until(tokio::time::Instant::from_std(scheduled)).await;
+        Ok(())
     }
 
     async fn get_with_retry(&self, url: &str) -> Result<Response> {
         let mut attempt = 0;
         loop {
-            self.reserve_request_slot().await;
+            self.reserve_request_slot().await?;
             match self.http.get(url).send().await {
                 Ok(response) if !is_transient(response.status()) => return Ok(response),
                 Ok(response) if attempt >= self.max_retries => return Ok(response),
                 Ok(response) => {
-                    let delay = retry_delay(&response, attempt);
+                    let delay = crate::provider::retry_delay(&response, attempt)?;
                     tokio::time::sleep(delay).await;
                 }
                 Err(error) if attempt >= self.max_retries => {
                     return Err(Error::Provider(error.to_string()));
                 }
                 Err(_) => {
-                    tokio::time::sleep(exponential_delay(attempt)).await;
+                    tokio::time::sleep(crate::provider::exponential_delay(attempt)).await;
                 }
             }
             attempt += 1;
@@ -248,13 +246,18 @@ impl MusicBrainzProvider {
         score: u32,
         explicit_id: bool,
     ) -> Result<ReleaseCandidate> {
-        let release_id = urlencoding::encode(release_id);
+        let encoded = urlencoding::encode(release_id);
         let url = format!(
-            "{API_BASE}/release/{release_id}?inc=recordings+artist-credits+release-groups+labels+discids&fmt=json"
+            "{API_BASE}/release/{encoded}?inc=recordings+artist-credits+release-groups+labels+discids&fmt=json"
         );
         let response = self.get_with_retry(&url).await?;
         ensure_success(&response, "release lookup")?;
         let mut release: Release = decode_json_limited(response, "release lookup").await?;
+        if release.id != release_id {
+            return Err(Error::Provider(
+                "MusicBrainz returned a different release.".into(),
+            ));
+        }
         release.score = score;
         Ok(release.into_candidate(explicit_id))
     }
@@ -304,43 +307,50 @@ impl MetadataProvider for MusicBrainzProvider {
     }
 
     async fn search_releases(&self, query: &ReleaseQuery, limit: u32) -> Result<SearchPage> {
-        let expression = format!(
-            "artist:\"{}\" AND release:\"{}\"",
-            escape_lucene_phrase(&query.artist),
-            escape_lucene_phrase(&query.album)
-        );
-        let url = format!(
-            "{API_BASE}/release?query={}&limit={limit}&fmt=json",
-            urlencoding::encode(&expression)
-        );
-        let response = self.get_with_retry(&url).await?;
-        ensure_success(&response, "release search")?;
-        let result: ReleaseSearchResult = decode_json_limited(response, "release search").await?;
+        crate::provider::bounded_search(limit, async {
+            let expression = format!(
+                "artist:\"{}\" AND release:\"{}\"",
+                escape_lucene_phrase(&query.artist),
+                escape_lucene_phrase(&query.album)
+            );
+            let url = format!(
+                "{API_BASE}/release?query={}&limit={limit}&fmt=json",
+                urlencoding::encode(&expression)
+            );
+            let response = self.get_with_retry(&url).await?;
+            ensure_success(&response, "release search")?;
+            let result: ReleaseSearchResult =
+                decode_json_limited(response, "release search").await?;
 
-        let requested = result.releases.len();
-        let mut candidates = Vec::with_capacity(requested);
-        let mut errors = Vec::new();
-        for release in result.releases {
-            match self
-                .lookup_release_detail(&release.id, release.score, false)
-                .await
-            {
-                Ok(candidate) => candidates.push(candidate),
-                Err(error) => errors.push(ProviderFailure {
-                    external_id: Some(release.id),
-                    detail: error.to_string(),
-                    retriable: true,
-                }),
+            let (releases, truncated) =
+                crate::provider::bounded_unique(result.releases, limit, |r| r.id.clone());
+            let requested = releases.len();
+            let incomplete = truncated || result.count.is_some_and(|count| count > requested);
+            let mut candidates = Vec::with_capacity(requested);
+            let mut errors = Vec::new();
+            for release in releases {
+                match self
+                    .lookup_release_detail(&release.id, release.score, false)
+                    .await
+                {
+                    Ok(candidate) => candidates.push(candidate),
+                    Err(error) => errors.push(ProviderFailure {
+                        external_id: Some(release.id),
+                        detail: error.to_string(),
+                        retriable: true,
+                    }),
+                }
             }
-        }
-        let resolved = candidates.len();
-        Ok(SearchPage {
-            candidates,
-            requested,
-            resolved,
-            complete: errors.is_empty(),
-            errors,
+            let resolved = candidates.len();
+            Ok(SearchPage {
+                candidates,
+                requested,
+                resolved,
+                complete: !incomplete && errors.is_empty(),
+                errors,
+            })
         })
+        .await
     }
 
     async fn lookup_release(&self, id: &ProviderEntityId) -> Result<ReleaseCandidate> {
@@ -349,28 +359,29 @@ impl MetadataProvider for MusicBrainzProvider {
                 "MusicBrainz direct release lookup requires a MusicBrainz release ID".into(),
             ));
         }
-        self.lookup_release_detail(id.value(), 0, true).await
+        self.lookup_release_detail(id.value(), 100, true).await
     }
 
     async fn search_tracks(&self, query: &TrackQuery, limit: u32) -> Result<Vec<TrackCandidate>> {
-        let expression = format!(
-            "artist:\"{}\" AND recording:\"{}\"",
-            escape_lucene_phrase(&query.artist),
-            escape_lucene_phrase(&query.title)
-        );
-        let url = format!(
-            "{API_BASE}/recording?query={}&limit={limit}&fmt=json",
-            urlencoding::encode(&expression)
-        );
-        let response = self.get_with_retry(&url).await?;
-        ensure_success(&response, "recording search")?;
-        let result: RecordingSearchResult =
-            decode_json_limited(response, "recording search").await?;
-        Ok(result
-            .recordings
-            .into_iter()
-            .map(recording_candidate)
-            .collect())
+        crate::provider::bounded_search(limit, async {
+            let expression = format!(
+                "artist:\"{}\" AND recording:\"{}\"",
+                escape_lucene_phrase(&query.artist),
+                escape_lucene_phrase(&query.title)
+            );
+            let url = format!(
+                "{API_BASE}/recording?query={}&limit={limit}&fmt=json",
+                urlencoding::encode(&expression)
+            );
+            let response = self.get_with_retry(&url).await?;
+            ensure_success(&response, "recording search")?;
+            let result: RecordingSearchResult =
+                decode_json_limited(response, "recording search").await?;
+            let (recordings, _) =
+                crate::provider::bounded_unique(result.recordings, limit, |r| r.id.clone());
+            Ok(recordings.into_iter().map(recording_candidate).collect())
+        })
+        .await
     }
 
     async fn lookup_track(&self, track_id: &str) -> Result<TrackCandidate> {
@@ -491,7 +502,7 @@ fn recording_candidate(entry: RecordingSearchEntry) -> TrackCandidate {
         artist: format_artist_credit(&entry.artist_credit),
         length_ms: entry.length,
         provider_score: f64::from(entry.score.min(100)) / 100.0,
-        release_external_id: entry.releases.first().map(|release| release.id.clone()),
+        release_external_id: None,
     }
 }
 
@@ -667,22 +678,6 @@ async fn decode_json_limited<T: DeserializeOwned>(
 
 fn is_transient(status: StatusCode) -> bool {
     status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error()
-}
-
-fn retry_delay(response: &Response, attempt: u32) -> Duration {
-    response
-        .headers()
-        .get(reqwest::header::RETRY_AFTER)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.parse::<u64>().ok())
-        .map_or_else(
-            || exponential_delay(attempt),
-            |seconds| Duration::from_secs(seconds.min(MAX_RETRY_AFTER_SECONDS)),
-        )
-}
-
-fn exponential_delay(attempt: u32) -> Duration {
-    Duration::from_millis(250 * 2_u64.saturating_pow(attempt.min(5)))
 }
 
 fn append_limited(

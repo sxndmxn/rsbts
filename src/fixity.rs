@@ -10,7 +10,7 @@ use serde_json::json;
 use crate::asset::digest_reader;
 use crate::db::{file_identity, Library};
 use crate::fsops::ReadRoot;
-use crate::media::{decoded_audio_essence_hash_from_file, probe_media_from_file, MediaDescriptor};
+use crate::media::{probe_media_from_file, MediaDescriptor};
 use crate::operations::{append_plan_event, PlanId, PlanKind, PlanState};
 use crate::{Error, Result};
 
@@ -345,6 +345,14 @@ struct ObservedEvidence {
     essence: Option<String>,
 }
 
+fn asset_revision(connection: &rusqlite::Connection) -> Result<u64> {
+    Ok(connection.query_row(
+        "SELECT revision FROM asset_revision WHERE singleton=1",
+        [],
+        |row| row.get(0),
+    )?)
+}
+
 fn managed_asset_count(connection: &rusqlite::Connection) -> Result<u64> {
     Ok(
         connection.query_row("SELECT COUNT(*) FROM assets WHERE managed = 1", [], |row| {
@@ -357,7 +365,7 @@ impl Library {
     /// Persist an audit preview. Approval and execution are separate.
     pub fn plan_fixity(&self, mode: FixityMode) -> Result<FixityPlan> {
         let asset_count = managed_asset_count(&self.conn)?;
-        let request = json!({"mode": mode});
+        let request = json!({"mode": mode,"asset_revision":asset_revision(&self.conn)?});
         let preview = fixity_preview(mode, asset_count, false);
         let id =
             self.create_durable_plan(PlanKind::Audit, &request, &preview, Some(asset_count))?;
@@ -462,7 +470,7 @@ impl Library {
             let request = json!({
                 "mode": schedule.mode,
                 "schedule_id": schedule.id,
-                "scheduled_for": schedule.next_run_at,
+                "scheduled_for": schedule.next_run_at, "asset_revision":asset_revision(&transaction)?,
             });
             let preview = fixity_preview(schedule.mode, asset_count, true);
             let timestamp = crate::format_timestamp(now);
@@ -627,6 +635,13 @@ impl Library {
     }
 
     fn require_fixity_review(&self, plan: &FixityPlan) -> Result<()> {
+        if self.durable_plan(plan.id())?.request()["asset_revision"].as_u64()
+            != Some(asset_revision(&self.conn)?)
+        {
+            return Err(Error::Operation(
+                "The approved assets changed. Create a new verification plan.".into(),
+            ));
+        }
         if self.fixity_plan(plan.id())? != *plan {
             return Err(Error::Operation(
                 "fixity plan does not match its saved review".into(),
@@ -727,8 +742,8 @@ impl Library {
             ));
         }
         let mut statement = self.conn.prepare(
-            "SELECT fr.asset_id, a.absolute_path, fr.state, fr.detail
-             FROM fixity_results fr JOIN assets a ON a.id = fr.asset_id
+            "SELECT fr.asset_id, COALESCE(fr.observed_path,''), fr.state, fr.detail
+             FROM fixity_results fr
              WHERE fr.run_id = ?1 AND fr.asset_id > ?2
              ORDER BY fr.asset_id LIMIT ?3",
         )?;
@@ -909,8 +924,8 @@ impl Library {
             transaction.execute(
                 "INSERT OR REPLACE INTO fixity_results
                  (run_id, asset_id, state, observed_size, observed_blake3,
-                  observed_sha256, observed_audio_essence_hash, detail, checked_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                  observed_sha256, observed_audio_essence_hash, detail, checked_at, observed_path)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
                 params![
                     plan.id().as_str(),
                     result.asset_id,
@@ -920,11 +935,26 @@ impl Library {
                     observed.sha256,
                     observed.essence,
                     result.detail,
-                    now
+                    now,
+                    result
+                        .path
+                        .to_str()
+                        .ok_or_else(|| Error::Operation("Invalid result path.".into()))?
                 ],
             )?;
         }
         let checked = previous_checked.saturating_add(results.len() as u64);
+        if complete
+            && transaction.query_row(
+                "SELECT count(*) FROM fixity_results WHERE run_id=?1",
+                [plan.id().as_str()],
+                |row| row.get::<_, u64>(0),
+            )? != plan.asset_count
+        {
+            return Err(Error::Operation(
+                "Verification results do not cover the approved selection.".into(),
+            ));
+        }
         let cursor = results.last().map(|(result, _)| result.asset_id.as_str());
         transaction.execute(
             "UPDATE fixity_runs
@@ -1237,10 +1267,9 @@ fn inspect_asset(asset: &AssetEvidence, mode: FixityMode) -> (FixityResult, Obse
             }
         }
         if let Some(expected) = &asset.expected_essence {
-            match root
-                .open_file(&asset.absolute_path)
-                .and_then(|file| decoded_audio_essence_hash_from_file(file, &asset.absolute_path))
-            {
+            match root.open_file(&asset.absolute_path).and_then(|file| {
+                crate::media::expected_essence(file, &asset.absolute_path, expected)
+            }) {
                 Ok(essence) => {
                     observed.essence = Some(essence.clone());
                     if &essence != expected {
@@ -1745,6 +1774,18 @@ mod tests {
         assert_eq!(history.len(), 1);
         assert_eq!(history[0].plan_id(), plans[0].id());
         assert_eq!(history[0].failures(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn audit_fixity_rejects_changed_path_at_equal_count() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let (lib, plan) = approved_fixity_fixture(tmp.path())?;
+        lib.conn.execute(
+            "UPDATE assets SET absolute_path=absolute_path||'.other'",
+            [],
+        )?;
+        assert!(lib.run_fixity_page(&plan, 2).is_err());
         Ok(())
     }
 }

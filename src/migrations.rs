@@ -7,7 +7,7 @@ use rusqlite::{Connection, TransactionBehavior};
 
 use crate::{Error, Result};
 
-pub const LATEST_VERSION: u32 = 10;
+pub const LATEST_VERSION: u32 = 11;
 
 pub struct Migration {
     pub version: u32,
@@ -55,6 +55,10 @@ pub const MIGRATIONS: &[Migration] = &[
         version: 10,
         sql: include_str!("migrations/009_constant_time_statistics.sql"),
     },
+    Migration {
+        version: 11,
+        sql: include_str!("migrations/010_verification.sql"),
+    },
 ];
 
 #[derive(Debug, Clone, Default)]
@@ -101,7 +105,7 @@ pub fn run_migrations(
 
     // A current, tracked schema needs no writes and no deep scan. Full integrity and
     // foreign-key checks are intentionally owned by explicit audit and real migrations.
-    if had_tracking && current == LATEST_VERSION {
+    if recorded_version == LATEST_VERSION {
         return Ok(MigrationReport {
             from_version,
             to_version: current,
@@ -215,7 +219,11 @@ fn detect_untracked_version(conn: &Connection) -> Result<u32> {
             && table_exists(conn, "ancillary_metadata")?
             && table_exists(conn, "library_statistics")?
         {
-            Ok(10)
+            Ok(if table_exists(conn, "asset_revision")? {
+                11
+            } else {
+                10
+            })
         } else if has_source_identity
             && has_owned_identity
             && has_assets
@@ -397,7 +405,14 @@ fn verify_schema_version(conn: &Connection, version: u32) -> Result<()> {
         || (table_exists(conn, "library_statistics")?
             && table_exists(conn, "statistics_album_members")?
             && table_exists(conn, "statistics_artist_members")?);
-    if v1 && v2 && v3 && v4 && v5 && v6 && v7 && v8 && v9 && v10 {
+    let v11 = version < 11
+        || (table_exists(conn, "asset_revision")?
+            && column_exists(conn, "fixity_results", "observed_path")?
+            && schema_object_exists(conn, "trigger", "asset_inserted")?
+            && schema_object_exists(conn, "trigger", "asset_changed")?
+            && schema_object_exists(conn, "trigger", "asset_removed")?
+            && schema_object_exists(conn, "trigger", "root_policy_changed")?);
+    if v11 && v1 && v2 && v3 && v4 && v5 && v6 && v7 && v8 && v9 && v10 {
         Ok(())
     } else {
         Err(Error::Recovery(format!(

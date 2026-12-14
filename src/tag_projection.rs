@@ -10,7 +10,7 @@ use serde_json::json;
 use crate::asset::{digest_reader, FileDigests};
 use crate::db::{file_identity, file_object_identity, JournalFile, Library, OperationKind};
 use crate::failpoints;
-use crate::fsops::AnchoredRoot;
+use crate::fsops::{AnchoredRoot, ReadRoot};
 use crate::media::{decoded_audio_essence_hash_from_file, probe_media_from_file, MediaDescriptor};
 use crate::operations::{DurablePlan, PlanId, PlanKind, PlanState};
 use crate::tags::{
@@ -32,6 +32,7 @@ pub struct TagProjectionPlan {
     audio_essence_hash: String,
     before: TagSnapshot,
     tags: CanonicalTags,
+    credits_only: bool,
     profile: TagProfile,
 }
 
@@ -81,17 +82,28 @@ impl Library {
         tags: CanonicalTags,
         profile: TagProfile,
     ) -> Result<TagProjectionPlan> {
-        self.build_tag_projection(item_id, tags, profile, true)
+        self.build_tag_projection(item_id, tags, profile, true, false)
     }
 
-    /// Run the exact projection validation without persisting plan state.
+    /// Validate the file and proposed tags without authorizing a write.
     pub fn preview_tag_projection(
         &self,
         item_id: i64,
         tags: CanonicalTags,
         profile: TagProfile,
     ) -> Result<TagProjectionPlan> {
-        self.build_tag_projection(item_id, tags, profile, false)
+        self.build_tag_projection(item_id, tags, profile, false, false)
+    }
+
+    /// Change only title, album and their artist credits.
+    pub fn plan_credit_edit(
+        &self,
+        item_id: i64,
+        tags: CanonicalTags,
+        profile: TagProfile,
+        preview: bool,
+    ) -> Result<TagProjectionPlan> {
+        self.build_tag_projection(item_id, tags, profile, !preview, true)
     }
 
     #[allow(clippy::too_many_lines)]
@@ -101,6 +113,7 @@ impl Library {
         tags: CanonicalTags,
         profile: TagProfile,
         persist: bool,
+        credits_only: bool,
     ) -> Result<TagProjectionPlan> {
         let stored = self
             .conn
@@ -138,7 +151,12 @@ impl Library {
         }
         self.require_asset_root_mutation(&asset_id)?;
         let parent = anchored_parent(&path)?;
-        let root = AnchoredRoot::open(parent)?;
+        // Only a preview may use the portable read fallback.
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        if persist {
+            AnchoredRoot::open(parent)?;
+        }
+        let root = ReadRoot::open(parent)?;
         let metadata = root.entry_metadata(&path)?;
         if !metadata.is_file() || metadata.file_type().is_symlink() {
             return Err(Error::Operation(
@@ -157,13 +175,14 @@ impl Library {
             )));
         }
         let essence = decoded_audio_essence_hash_from_file(root.open_file(&path)?, &path)?;
-        if stored_essence
-            .as_deref()
-            .is_some_and(|stored| stored != essence)
-        {
-            return Err(Error::Operation(format!(
-                "asset {asset_id} decoded audio does not match its catalog evidence"
-            )));
+        if let Some(stored) = stored_essence.as_deref() {
+            if stored != essence
+                && crate::media::expected_essence(root.open_file(&path)?, &path, stored)? != stored
+            {
+                return Err(Error::Operation(format!(
+                    "asset {asset_id} decoded audio does not match its catalog evidence"
+                )));
+            }
         }
         let before = read_tag_snapshot_from_file(root.open_file(&path)?)?;
         let request = serde_json::to_value(&tags)?;
@@ -173,7 +192,7 @@ impl Library {
             "profile": profile,
             "policy_version": profile.policy_version(),
             "before": before,
-            "after": tags,
+            "after": tags,"credits_only":credits_only,
         });
         let plan_id = if persist {
             let id =
@@ -216,6 +235,7 @@ impl Library {
             source_size: digests.byte_size(),
             audio_essence_hash: essence,
             before,
+            credits_only,
             tags,
             profile,
         })
@@ -253,7 +273,7 @@ impl Library {
                 "profile": plan.profile,
                 "policy_version": plan.profile.policy_version(),
                 "before": plan.before,
-                "after": plan.tags,
+                "after": plan.tags,"credits_only":plan.credits_only,
             }),
         )?;
         self.require_projection_step(
@@ -283,7 +303,9 @@ impl<'a> TagProjectionExecutor<'a> {
     }
 
     /// Execute an approved tag projection, retaining the verified original.
+    #[allow(clippy::too_many_lines)] // Keep the journal transitions in execution order.
     pub fn execute(&mut self, plan: &TagProjectionPlan) -> Result<TagProjectionReceipt> {
+        self.library.require_persistent()?;
         self.library
             .require_tag_projection_review(plan)?
             .require_approved()?;
@@ -387,6 +409,7 @@ impl<'a> TagProjectionExecutor<'a> {
         }
     }
 
+    #[allow(clippy::too_many_lines)] // Keep the journal transitions in execution order.
     fn execute_journaled(
         &mut self,
         root: &AnchoredRoot,
@@ -406,10 +429,20 @@ impl<'a> TagProjectionExecutor<'a> {
         })?;
         {
             let mut staged = root.open_file_read_write(rewrite)?;
-            rewrite_tags(&mut staged, &plan.path, &plan.tags, plan.profile)?;
+            rewrite_tags(
+                &mut staged,
+                &plan.path,
+                &plan.tags,
+                plan.profile,
+                plan.credits_only,
+            )?;
         }
         let after = read_tag_snapshot_from_file(root.open_file(rewrite)?)?;
-        validate_materialized_snapshot(&after, &plan.tags, plan.profile)?;
+        if plan.credits_only {
+            crate::tags::validate_credit_edit(&plan.before, &after, &plan.tags, plan.profile)?;
+        } else {
+            validate_materialized_snapshot(&after, &plan.tags, plan.profile)?;
+        }
         if after.unprojected_digest() != plan.before.unprojected_digest()
             || after.picture_digest() != plan.before.picture_digest()
         {
@@ -452,6 +485,10 @@ impl<'a> TagProjectionExecutor<'a> {
         self.library
             .set_operation_state(operation_id, "finalizing", None)?;
         root.rename_noreplace(&plan.path, original)?;
+        if let Err(error) = revalidate_source_at(root, plan, original) {
+            root.rename_noreplace(original, &plan.path)?;
+            return Err(error);
+        }
         self.library
             .set_file_state(operation_id, 1, "quarantined")?;
         root.rename_noreplace(rewrite, &plan.path)?;
@@ -594,10 +631,18 @@ impl<'a> TagProjectionExecutor<'a> {
 }
 
 fn revalidate_source(root: &AnchoredRoot, plan: &TagProjectionPlan) -> Result<()> {
-    let metadata = root.entry_metadata(&plan.path)?;
-    let digests = digest_reader(root.open_file(&plan.path)?)?;
-    let essence = decoded_audio_essence_hash_from_file(root.open_file(&plan.path)?, &plan.path)?;
-    let snapshot = read_tag_snapshot_from_file(root.open_file(&plan.path)?)?;
+    revalidate_source_at(root, plan, &plan.path)
+}
+
+fn revalidate_source_at(
+    root: &AnchoredRoot,
+    plan: &TagProjectionPlan,
+    captured: &Path,
+) -> Result<()> {
+    let metadata = root.entry_metadata(captured)?;
+    let digests = digest_reader(root.open_file(captured)?)?;
+    let essence = decoded_audio_essence_hash_from_file(root.open_file(captured)?, &plan.path)?;
+    let snapshot = read_tag_snapshot_from_file(root.open_file(captured)?)?;
     if !metadata.is_file()
         || metadata.file_type().is_symlink()
         || file_identity(&metadata) != plan.source_identity
@@ -692,7 +737,7 @@ mod tests {
 
     fn managed_library(path: &Path) -> Result<(Library, i64)> {
         let metadata = std::fs::metadata(path)?;
-        let mut library = Library::open_in_memory()?;
+        let mut library = Library::open(&path.with_extension("test.db"))?;
         let operation = library.create_operation(OperationKind::ImportCopy, &[])?;
         let album = Album {
             id: None,
@@ -735,6 +780,49 @@ mod tests {
             .and_then(|item| item.id)
             .ok_or_else(|| Error::Operation("test import has no item ID".into()))?;
         Ok((library, id))
+    }
+
+    #[test]
+    fn audit_editor_keeps_file_during_publication() -> Result<()> {
+        let temporary = tempfile::tempdir()?;
+        let path = temporary.path().join("track.wav");
+        std::fs::write(&path, wav(&[0, 1, -1, 2]))?;
+        let (mut library, item_id) = managed_library(&path)?;
+        let tags =
+            CanonicalTags::new("New", vec!["Artist".into()], "Album", vec!["Artist".into()])?;
+        let plan = library.plan_tag_projection(item_id, tags, TagProfile::PortablePlayer)?;
+        library.approve_tag_projection(&plan)?;
+        let edited = path.clone();
+        library.conn.create_scalar_function(
+            "edit_original",
+            0,
+            rusqlite::functions::FunctionFlags::SQLITE_UTF8,
+            move |_| {
+                std::fs::write(&edited, b"concurrent edit")
+                    .map_err(|err| rusqlite::Error::UserFunctionError(Box::new(err)))?;
+                Ok(true)
+            },
+        )?;
+        library.conn.execute_batch(
+            "CREATE TEMP TRIGGER before_publish AFTER UPDATE OF state ON operation_journal
+            WHEN NEW.state='finalizing' BEGIN SELECT edit_original(); END;",
+        )?;
+        let result = TagProjectionExecutor::new(&mut library).execute(&plan);
+        assert_eq!(std::fs::read(&path)?, b"concurrent edit");
+        let stage = PathBuf::from(library.conn.query_row(
+            "SELECT staged_path FROM operation_files WHERE role='tag-rewrite'",
+            [],
+            |r| r.get::<_, String>(0),
+        )?);
+        for _ in 0..2 {
+            assert!(stage.is_file());
+            assert_eq!(library.recover_pending()?.unresolved.len(), 1);
+            assert_eq!(std::fs::read(&path)?, b"concurrent edit");
+        }
+        std::fs::rename(&stage, temporary.path().join("review.wav"))?;
+        assert_eq!(library.recover_pending()?.unresolved, [] as [String; 0]);
+        assert!(result.is_err());
+        Ok(())
     }
 
     #[test]

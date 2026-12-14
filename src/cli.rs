@@ -390,9 +390,14 @@ pub async fn run(
         Commands::Fixity { action } => {
             fixity_command(&library, &action, output).map_err(Into::into)
         }
-        Commands::Verify { query } => {
-            verify(&mut library, &config.library.directory, &query, output).map_err(Into::into)
-        }
+        Commands::Verify { query, adopt } => verify(
+            &mut library,
+            &config.library.directory,
+            &query,
+            output,
+            adopt,
+        )
+        .map_err(Into::into),
         Commands::Update { query, dry_run } => update(&library, &query, dry_run, output, streams),
         Commands::Write {
             query,
@@ -503,7 +508,7 @@ fn preflight(command: &Commands) -> Result<()> {
         Commands::Stats { query } => {
             Query::parse_args(query)?;
         }
-        Commands::Update { query, .. } | Commands::Verify { query } => {
+        Commands::Update { query, .. } | Commands::Verify { query, .. } => {
             parse_query(query)?;
         }
         Commands::Remove { query, .. } => {
@@ -769,10 +774,13 @@ async fn import(
         });
     }
 
+    let mut pending = Vec::new();
+    let mut destinations = std::collections::HashSet::new();
     for album_plan in plan.albums {
         if output == OutputFormat::Text {
             print_album_plan(&album_plan, streams)?;
         }
+        streams.finish()?;
         let decision = choose_import(&album_plan, dry_run, existing_tags, yes)?;
         if decision.choice == ApprovalChoice::Skip {
             if output == OutputFormat::Text {
@@ -823,15 +831,41 @@ async fn import(
         if output == OutputFormat::Text {
             print_approved(&approved, streams)?;
         }
+        for path in approved
+            .tracks()
+            .iter()
+            .map(|t| t.destination.as_path())
+            .chain(approved.artwork().map(|art| art.destination.as_path()))
+        {
+            if !destinations.insert(rsbts::naming::destination_key(path)?) {
+                return Err(Error::Import(format!(
+                    "Multiple groups target {}. Change the path format.",
+                    path.display()
+                ))
+                .into());
+            }
+        }
+        pending.push((album_plan.source_album, decision.selection, approved));
+    }
+    streams.finish()?;
+    if !pending.is_empty()
+        && !dry_run
+        && !yes
+        && !confirm("Import all listed files with these metadata and destinations?")?
+    {
+        return Ok(Outcome::Partial);
+    }
+    for (album, selection, approved) in pending {
+        let files=approved.tracks().iter().map(|t| serde_json::json!({"source":t.source,"destination":t.destination,"metadata":t.item})).collect::<Vec<_>>();
+        let details = serde_json::json!({"album":album,"selection":selection,"action":approved.action(),"files":files,
+            "artwork":approved.artwork().map(|a| serde_json::json!({"destination":a.destination,"original":a.original.path()}))});
         if dry_run {
             if output == OutputFormat::Text {
                 println!("  Dry run: no changes made");
             }
-            execution.push(serde_json::json!({
-                "album": album_plan.source_album,
-                "state": "previewed",
-                "selection": decision.selection,
-            }));
+            let mut result = details;
+            result["state"] = "previewed".into();
+            execution.push(result);
             continue;
         }
         match ImportExecutor::new(library).execute(approved) {
@@ -848,14 +882,16 @@ async fn import(
                         eprintln!("  Warning: post-commit cleanup required automatic recovery");
                     }
                 }
-                execution.push(serde_json::to_value(report)?);
+                let mut result = serde_json::to_value(report)?;
+                result["plan"] = details;
+                execution.push(result);
             }
             Err(error) => {
                 if output == OutputFormat::Text {
                     eprintln!("  Album failed: {}", terminal_safe(&error));
                 }
                 execution.push(serde_json::json!({
-                    "album": album_plan.source_album,
+                    "album": album,
                     "state": "failed",
                     "error": error.to_string(),
                 }));
@@ -911,13 +947,10 @@ fn choose_import(
     yes: bool,
 ) -> Result<ImportDecision> {
     if existing_tags {
-        if dry_run || yes || confirm("Import this album with existing tags?")? {
-            return Ok(ImportDecision::selected(
-                ApprovalChoice::AsIs,
-                "existing-tags",
-            ));
-        }
-        return Ok(ImportDecision::selected(ApprovalChoice::Skip, "declined"));
+        return Ok(ImportDecision::selected(
+            ApprovalChoice::AsIs,
+            "existing-tags",
+        ));
     }
 
     if dry_run || yes {
@@ -1115,6 +1148,40 @@ fn print_candidate_changes(
             continue;
         };
         let index = assignment.item_index + 1;
+        difference(
+            &format!("Track {index} recording ID"),
+            item.track_external_id
+                .as_ref()
+                .map_or("unknown", rsbts::ExternalId::value),
+            if release.provider == "discogs" {
+                "unassigned"
+            } else {
+                &track.external_id
+            },
+        )?;
+        difference(
+            &format!("Track {index} release ID"),
+            item.release_external_id
+                .as_ref()
+                .map_or("unknown", rsbts::ExternalId::value),
+            if plan.singleton {
+                "no edition selected"
+            } else {
+                &release.external_id
+            },
+        )?;
+        difference(
+            &format!("Track {index} release-track ID"),
+            item.extended
+                .external_ids
+                .iter()
+                .find(|id| matches!(id.kind(), "release-track" | "release_track"))
+                .map_or("unknown", rsbts::ExternalId::value),
+            track
+                .release_track_external_id
+                .as_deref()
+                .unwrap_or("unknown"),
+        )?;
         difference(&format!("Track {index} title"), &item.title, &track.title)?;
         difference(
             &format!("Track {index} artist"),
@@ -1146,8 +1213,8 @@ fn print_candidate_changes(
 }
 
 fn print_approved(plan: &ApprovedAlbumPlan, streams: &mut Streams<'_>) -> CliResult<()> {
-    outln!(streams, "  Planned destinations:");
-    for track in &plan.tracks {
+    outln!(streams, "  Planned destinations ({:?}):", plan.action());
+    for track in plan.tracks() {
         outln!(
             streams,
             "    {} -> {}{}",
@@ -1160,7 +1227,14 @@ fn print_approved(plan: &ApprovedAlbumPlan, streams: &mut Streams<'_>) -> CliRes
             }
         );
     }
-    if let Some(artwork) = &plan.artwork {
+    if let Some(artwork) = plan.artwork() {
+        if !artwork.original_already_present {
+            outln!(
+                streams,
+                "    original artwork -> {}",
+                terminal_safe(artwork.original.path().display())
+            );
+        }
         outln!(
             streams,
             "    cover art -> {}",
@@ -1192,11 +1266,15 @@ fn list(
     let limit = list_limit(limit)?;
     let query = Query::parse_args(arguments)?;
     let template = format.map(DisplayTemplate::parse).transpose()?;
+    let mut writer = io::BufWriter::new(io::stdout());
+    let mut first = true;
+    if output == OutputFormat::Json {
+        writer.write_all(b"[").map_err(Error::Stdout)?;
+    }
     if album {
-        let mut json_albums = Vec::new();
         library.visit_albums(&query, limit, |album| {
             if output == OutputFormat::Json {
-                json_albums.push(album);
+                write_json_row(&mut writer, &mut first, &album)?;
             } else if output == OutputFormat::Jsonl {
                 emit(output, &album)?;
             } else if path {
@@ -1225,14 +1303,10 @@ fn list(
             }
             Ok(())
         })?;
-        if output == OutputFormat::Json {
-            emit(output, &json_albums)?;
-        }
     } else {
-        let mut json_items = Vec::new();
         library.visit_items(&query, limit, |item| {
             if output == OutputFormat::Json {
-                json_items.push(item);
+                write_json_row(&mut writer, &mut first, &item)?;
             } else if output == OutputFormat::Jsonl {
                 emit(output, &item)?;
             } else if path {
@@ -1250,11 +1324,27 @@ fn list(
             }
             Ok(())
         })?;
-        if output == OutputFormat::Json {
-            emit(output, &json_items)?;
-        }
+    }
+    if output == OutputFormat::Json {
+        writer
+            .write_all(b"]\n")
+            .and_then(|()| writer.flush())
+            .map_err(Error::Stdout)?;
     }
     Ok(Outcome::Success)
+}
+
+fn write_json_row(
+    writer: &mut impl Write,
+    first: &mut bool,
+    value: &impl serde::Serialize,
+) -> Result<()> {
+    let bytes = serde_json::to_vec(value)?;
+    if !*first {
+        writer.write_all(b",").map_err(Error::Stdout)?;
+    }
+    *first = false;
+    writer.write_all(&bytes).map_err(Error::Stdout)
 }
 
 fn stats(
@@ -1376,6 +1466,12 @@ fn audit(
     }
     for issue in report.issues() {
         match issue {
+            AuditIssue::IncompatibleCatalogLink { item_id } => {
+                outln!(
+                    streams,
+                    "Incompatible recording or edition for item {item_id}"
+                );
+            }
             AuditIssue::RetainedFileOwnershipConflict {
                 path,
                 asset_id,
@@ -1564,6 +1660,7 @@ fn integrity(library: &Library, output: OutputFormat) -> Result<Outcome> {
     })
 }
 
+#[allow(clippy::too_many_lines)]
 fn update(
     library: &Library,
     query: &[String],
@@ -1584,15 +1681,24 @@ fn update(
         match result {
             Ok((id, value)) if dry_run => {
                 let changes = core_field_changes(&item, &value);
-                if !changes.is_empty() {
+                let extended_changed = value.extended != item.extended
+                    || value.track_external_id != item.track_external_id
+                    || value.release_external_id != item.release_external_id;
+                if !changes.is_empty() || extended_changed {
                     previews.push(serde_json::json!({
                         "item_id": id,
                         "path": item.path,
-                        "changes": changes,
+                        "changes": changes,"partial":extended_changed,
                     }));
                     if output == OutputFormat::Text {
                         outln!(streams, "  {}", terminal_safe(item.path.display()));
                         write_field_changes(streams, &changes)?;
+                        if extended_changed {
+                            outln!(
+                                streams,
+                                "    Partial preview. Extended metadata or identifiers differ."
+                            );
+                        }
                     }
                 }
             }
@@ -1619,7 +1725,10 @@ fn update(
             outln!(
                 streams,
                 "Update preview: {} item(s) with core field changes; {} failed",
-                previews.len(),
+                previews
+                    .iter()
+                    .filter(|p| p["changes"].as_array().is_some_and(|c| !c.is_empty()))
+                    .count(),
                 failures.len()
             );
             outln!(streams, "No changes made");
@@ -1669,9 +1778,10 @@ fn verify(
     root: &std::path::Path,
     query: &[String],
     output: OutputFormat,
+    adopt: bool,
 ) -> Result<Outcome> {
     let query = parse_query(query)?;
-    let report = library.verify_items(&query, root)?;
+    let report = library.verify_selected(&query, root, adopt)?;
     if output == OutputFormat::Text {
         println!("Verified {} asset(s)", report.verified);
         for (item_id, path, detail) in &report.skipped {
@@ -1716,9 +1826,26 @@ fn write_tags(
     } else {
         require_selection(raw_query, "write")?
     };
-    let plan = TagWritePlan::build(library, &query)?;
+    let plan = match TagWritePlan::build(library, &query) {
+        Ok(plan) => plan,
+        Err(error) if !dry_run && output != OutputFormat::Text => {
+            if output == OutputFormat::Jsonl {
+                emit(
+                    output,
+                    &serde_json::json!({"operation":"write","files":[],"blocked":true}),
+                )?;
+            }
+            emit(
+                output,
+                &serde_json::json!({"operation":"write","written":0,"failures":[{"error":error.to_string()}]}),
+            )?;
+            return Ok(Outcome::Partial);
+        }
+        Err(error) => return Err(error.into()),
+    };
     let preview = serde_json::json!({
         "operation": "write",
+        "changes": plan.files.iter().map(rsbts::write::PlannedTagWrite::changes).collect::<Vec<_>>(),
         "files": plan.files.iter().map(|file| &file.item.path).collect::<Vec<_>>(),
         "dry_run": dry_run,
     });
@@ -1726,6 +1853,15 @@ fn write_tags(
         outln!(streams, "Tag-write plan: {} file(s)", plan.files.len());
         for file in &plan.files {
             outln!(streams, "  {}", terminal_safe(file.item.path.display()));
+            for (field, (before, after)) in file.changes() {
+                outln!(
+                    streams,
+                    "    {}  {} -> {}",
+                    terminal_safe(field),
+                    terminal_safe(serde_json::to_string(before)?),
+                    terminal_safe(serde_json::to_string(after)?)
+                );
+            }
         }
     } else if output == OutputFormat::Jsonl || dry_run || plan.files.is_empty() {
         emit(output, &preview)?;
@@ -1736,6 +1872,7 @@ fn write_tags(
         }
         return Ok(Outcome::Success);
     }
+    streams.finish()?;
     if !yes
         && !Confirm::new()
             .with_prompt("Write database metadata to every listed file?")
@@ -1831,6 +1968,7 @@ fn move_files(
         }
         return Ok(Outcome::Success);
     }
+    streams.finish()?;
     if !yes
         && !Confirm::new()
             .with_prompt("Move every listed file?")
@@ -1920,10 +2058,16 @@ fn migrate_beets(
     output: OutputFormat,
     streams: &mut Streams<'_>,
 ) -> CliResult<Outcome> {
-    let output_database = output_database.map_or_else(
+    let output_database = std::path::absolute(output_database.map_or_else(
         || config.library.database.clone(),
         std::path::Path::to_path_buf,
-    );
+    ))
+    .map_err(Error::from)?;
+    let absolute_config = output_config
+        .map(std::path::absolute)
+        .transpose()
+        .map_err(Error::from)?;
+    let output_config = absolute_config.as_deref();
     if let Some(path) = output_config {
         if std::path::absolute(path).map_err(Error::from)?
             == std::path::absolute(&output_database).map_err(Error::from)?
@@ -1991,6 +2135,7 @@ fn migrate_beets(
             Outcome::Partial
         });
     }
+    streams.finish()?;
     if !yes
         && !Confirm::new()
             .with_prompt("Create the new rsbts database from this Beets library?")
@@ -2013,6 +2158,7 @@ fn migrate_beets(
         ".{name}.rsbts-migrate-{}.tmp",
         uuid::Uuid::new_v4()
     ));
+    let mut published = false;
     let import_result = (|| -> Result<()> {
         let mut library = Library::open(&temporary)?;
         library.import_migrated_groups(&migration.groups)?;
@@ -2024,6 +2170,7 @@ fn migrate_beets(
         }
         drop(library);
         std::fs::hard_link(&temporary, &output_database)?;
+        published = true;
         std::fs::File::open(parent)?.sync_all()?;
         std::fs::remove_file(&temporary)?;
         if let Some(output_config) = output_config {
@@ -2034,7 +2181,12 @@ fn migrate_beets(
     if import_result.is_err() && temporary.exists() {
         let _ = std::fs::remove_file(&temporary);
     }
-    import_result?;
+    if let Err(error) = import_result {
+        if published {
+            return Err(Error::Recovery(format!("Migration published {}. Verify the database and set library.database to this absolute path before use. {error}",output_database.display())).into());
+        }
+        return Err(error.into());
+    }
     if output == OutputFormat::Text {
         outln!(
             streams,
@@ -2064,11 +2216,21 @@ fn remove(
         println!(
             "Removal plan: {} database row(s), {} existing file(s) to quarantine, {} missing file(s)",
             plan.items.len(),
-            plan.items.len().saturating_sub(plan.missing_files.len()) * usize::from(delete),
+            plan.files.len(),
             plan.missing_files.len()
         );
         for item in &plan.items {
-            println!("  {}", terminal_safe(item.path.display()));
+            println!("  row {}", terminal_safe(item.path.display()));
+        }
+        for file in &plan.files {
+            println!(
+                "  quarantine {} {}",
+                terminal_safe(&file.role),
+                terminal_safe(file.path.display())
+            );
+        }
+        for path in &plan.missing_files {
+            println!("  missing {}", terminal_safe(path.display()));
         }
     }
     if dry_run || plan.items.is_empty() {
@@ -2082,6 +2244,7 @@ fn remove(
         }
         return Ok(Outcome::Success);
     }
+    streams.finish()?;
     if !yes {
         let confirmed = Confirm::new()
             .with_prompt(if delete {
@@ -2238,6 +2401,7 @@ fn modify(
         }
         return Ok(Outcome::Success);
     }
+    streams.finish()?;
     if !yes && !confirm("Modify all listed items?")? {
         outln!(streams, "Cancelled; no changes made");
         return Ok(Outcome::Partial);
@@ -2289,27 +2453,29 @@ fn provider_refresh(
     } else {
         library.plan_provider_refresh(kind, &id)?
     };
-    if dry_run {
-        if output == OutputFormat::Text {
+    if output == OutputFormat::Text {
+        println!(
+            "Provider refresh: {} field-level change(s)",
+            plan.diffs().len()
+        );
+        for diff in plan.diffs() {
             println!(
-                "Provider refresh: {} field-level change(s)",
-                plan.diffs().len()
+                "  {}: {:?} -> {:?}",
+                diff.field(),
+                diff.before(),
+                diff.after()
             );
-            for diff in plan.diffs() {
-                println!(
-                    "  {}: {:?} -> {:?}",
-                    diff.field(),
-                    diff.before(),
-                    diff.after()
-                );
-            }
-            println!("Dry run: canonical values and media tags are unchanged");
-        } else {
-            emit(
-                output,
-                &serde_json::json!({"plan": plan, "executed": false}),
-            )?;
         }
+        if dry_run {
+            println!("Dry run: canonical values and media tags are unchanged");
+        }
+    } else if dry_run {
+        emit(
+            output,
+            &serde_json::json!({"plan": plan, "executed": false}),
+        )?;
+    }
+    if dry_run {
         return Ok(Outcome::Success);
     }
     if !yes && !confirm("Apply every reviewed canonical field change (media tags stay unchanged)?")?
@@ -2348,24 +2514,22 @@ fn tag_project(
 ) -> Result<Outcome> {
     let profile = parse_tag_profile(raw_profile)?;
     let tags = CanonicalTags::new(title, artists, album, album_artists)?;
-    let plan = if dry_run {
-        library.preview_tag_projection(item_id, tags, profile)?
-    } else {
-        library.plan_tag_projection(item_id, tags, profile)?
-    };
-    if dry_run {
-        if output == OutputFormat::Text {
-            println!(
-                "Tag projection {}: {} (original retained)",
-                plan.id().as_str(),
-                terminal_safe(plan.path().display())
-            );
-        } else {
-            emit(
-                output,
-                &serde_json::json!({"plan": plan, "executed": false}),
-            )?;
+    let plan = library.plan_credit_edit(item_id, tags.clone(), profile, dry_run)?;
+    if output == OutputFormat::Text {
+        println!(
+            "Tag projection {}: {} (original retained)",
+            plan.id().as_str(),
+            terminal_safe(plan.path().display())
+        );
+        let edits = serde_json::to_value(&tags)?;
+        for key in ["title", "track_artists", "album", "album_artists"] {
+            println!("  {key} = {}", terminal_safe(&edits[key]));
         }
+        println!("All other metadata fields stay unchanged.");
+    } else if dry_run {
+        emit(output, &serde_json::json!({"plan":plan,"executed":false}))?;
+    }
+    if dry_run {
         return Ok(Outcome::Success);
     }
     if !yes && !confirm("Write this tag projection and retain the original file?")? {
@@ -2400,20 +2564,20 @@ fn path_project(
     } else {
         library.plan_path_projection(asset_id, destination, profile)?
     };
+    if output == OutputFormat::Text {
+        println!(
+            "Path projection {}: {} -> {}",
+            plan.id().as_str(),
+            terminal_safe(plan.source().display()),
+            terminal_safe(plan.destination().display())
+        );
+    } else if dry_run {
+        emit(
+            output,
+            &serde_json::json!({"plan": plan, "executed": false}),
+        )?;
+    }
     if dry_run {
-        if output == OutputFormat::Text {
-            println!(
-                "Path projection {}: {} -> {}",
-                plan.id().as_str(),
-                terminal_safe(plan.source().display()),
-                terminal_safe(plan.destination().display())
-            );
-        } else {
-            emit(
-                output,
-                &serde_json::json!({"plan": plan, "executed": false}),
-            )?;
-        }
         return Ok(Outcome::Success);
     }
     if !yes && !confirm("Apply this journaled no-clobber path projection?")? {
@@ -2773,6 +2937,7 @@ fn parse_naming_profile(value: &str) -> Result<NamingProfile> {
 }
 
 fn confirm(prompt: &str) -> Result<bool> {
+    io::stdout().flush().map_err(Error::Stdout)?;
     Confirm::new()
         .with_prompt(prompt)
         .default(false)
@@ -2810,6 +2975,7 @@ fn require_selection(query: &[String], operation: &str) -> Result<Query> {
         )));
     }
     let query = Query::parse_args(query)?;
+    query.validate_mutation()?;
     if !query.has_filters() {
         return Err(Error::Query(format!(
             "{operation} query requires an explicit filter; sort terms do not select items"
@@ -2971,6 +3137,7 @@ mod tests {
             extended: ExtendedMetadata::default(),
         };
         Ok(AlbumPlan {
+            evidence: rsbts::import::ScanEvidence::default(),
             source_artist: "Artist".into(),
             source_album: "Album".into(),
             items: vec![item],

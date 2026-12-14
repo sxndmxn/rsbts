@@ -104,7 +104,38 @@ pub fn collision_key(value: &str) -> String {
     value.nfd().case_fold().nfkd().case_fold().nfkd().collect()
 }
 
-pub(crate) fn destination_key(path: &Path) -> Result<String> {
+pub(crate) fn reject_existing_alias(root: &Path, path: &Path) -> Result<()> {
+    let mut parent = root.to_path_buf();
+    let relative = path
+        .strip_prefix(root)
+        .map_err(|e| Error::PathFormat(e.to_string()))?;
+    for part in relative.components() {
+        let expected = part.as_os_str();
+        let key = collision_key(
+            expected
+                .to_str()
+                .ok_or_else(|| Error::PathFormat("Invalid destination encoding.".into()))?,
+        );
+        let entries = match std::fs::read_dir(&parent) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+            Err(e) => return Err(e.into()),
+        };
+        for entry in entries {
+            let actual = entry?.file_name();
+            if actual != expected && actual.to_str().is_some_and(|s| collision_key(s) == key) {
+                return Err(Error::PathFormat(format!(
+                    "Portable destination collision at {}",
+                    path.display()
+                )));
+            }
+        }
+        parent.push(expected);
+    }
+    Ok(())
+}
+
+pub fn destination_key(path: &Path) -> Result<String> {
     path.to_str()
         .map(collision_key)
         .ok_or_else(|| Error::PathFormat("The destination must have a UTF-8 path.".into()))
